@@ -1553,6 +1553,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "toml",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
