@@ -238,7 +238,9 @@ fn should_prefer_dark_theme() -> bool {
             .and_then(parse_terminal_palette_index);
 
         if let Some(index) = background_index {
-            return index <= 6;
+            // ANSI palette convention: indices 0-6 and 8 (dark grey) are dark
+            // backgrounds; 7 (light grey) and the bright pairs 9-15 are light.
+            return index <= 6 || index == 8;
         }
     }
 
