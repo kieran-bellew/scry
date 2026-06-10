@@ -1,28 +1,28 @@
 ---
 name: Bug report
 about: Report something that is not working as expected
-title: "[Bug] "
+title: '[Bug] '
 labels: []
 assignees: []
 ---
 
 ## Summary
 
-- 
+-
 
 ## Current behavior
 
-- 
+-
 
 ## Expected behavior
 
-- 
+-
 
 ## Steps to reproduce
 
-1. 
-2. 
-3. 
+1.
+2.
+3.
 
 ## Environment
 
@@ -33,4 +33,4 @@ assignees: []
 
 ## Additional context
 
-- 
+-

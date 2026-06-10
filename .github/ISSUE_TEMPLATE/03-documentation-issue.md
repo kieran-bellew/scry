@@ -1,14 +1,14 @@
 ---
 name: Documentation issue
 about: Report missing, incorrect, or unclear documentation
-title: "[Docs] "
+title: '[Docs] '
 labels: []
 assignees: []
 ---
 
 ## Summary
 
-- 
+-
 
 ## Current documentation issue
 
@@ -16,7 +16,7 @@ assignees: []
 
 ## Suggested update
 
-- 
+-
 
 ## Where this should be updated
 
@@ -24,4 +24,4 @@ assignees: []
 
 ## Additional context
 
-- 
+-

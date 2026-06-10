@@ -1,14 +1,14 @@
 ---
 name: Feature request
 about: Propose an idea or enhancement
-title: "[Feature] "
+title: '[Feature] '
 labels: []
 assignees: []
 ---
 
 ## Summary
 
-- 
+-
 
 ## Problem statement
 
@@ -16,12 +16,12 @@ assignees: []
 
 ## Proposed solution
 
-- 
+-
 
 ## Alternatives considered
 
-- 
+-
 
 ## Additional context
 
-- 
+-

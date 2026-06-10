@@ -1,14 +1,14 @@
-## What changed
+# What changed
 
-- 
+-
 
 ## Why
 
-- 
+-
 
 ## User-facing impact
 
-- 
+-
 
 ## Validation
 

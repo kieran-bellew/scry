@@ -1,3 +1,5 @@
+# Bundled syntax grammars
+
 These `.sublime-syntax` grammars are bundled into the scry binary at compile time.
 
 Any `*.sublime-syntax` file added here is automatically bundled; no manual `src/syntax.rs` update is required.
