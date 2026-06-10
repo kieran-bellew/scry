@@ -218,16 +218,108 @@ fn action_pair_label(keybindings: &KeyBindings, left: Action, right: Action) -> 
     )
 }
 
-fn key_legend(keybindings: &KeyBindings) -> String {
-    format!(
-        "{}: file  {}: hunk  {}: reviewed  {}: open  {}: help  {}: quit",
-        action_pair_label(keybindings, Action::PreviousFile, Action::NextFile),
-        action_pair_label(keybindings, Action::NextHunk, Action::PreviousHunk),
-        keybindings.primary_label_for_action(Action::ToggleReviewed),
-        keybindings.primary_label_for_action(Action::OpenEditor),
-        keybindings.primary_label_for_action(Action::Help),
-        keybindings.primary_label_for_action(Action::Quit),
-    )
+/// scry's version tag for the footer: `scry vX.Y.Z (abc1234)` when a git build
+/// hash is available, otherwise `scry vX.Y.Z`. The hash comes from the
+/// compile-time `SCRY_GIT_DESCRIBE` env var (emitted by `build.rs`); it is the
+/// empty string when built outside a git checkout, in which case the parens are
+/// omitted.
+fn version_tag() -> String {
+    let describe = env!("SCRY_GIT_DESCRIBE");
+    if describe.is_empty() {
+        format!("scry v{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("scry v{} ({describe})", env!("CARGO_PKG_VERSION"))
+    }
+}
+
+/// The styled key legend: each binding's key glyph in the brand accent, the
+/// `: label` in muted chrome. Returns one styled span sequence; the trailing
+/// padding to full width is applied by the caller.
+fn styled_key_legend(keybindings: &KeyBindings) -> Vec<Span<'static>> {
+    let accent = Style::default().fg(ui_theme().accent);
+    let dim = dir_style();
+    let entries = [
+        (
+            action_pair_label(keybindings, Action::PreviousFile, Action::NextFile),
+            "file",
+        ),
+        (
+            action_pair_label(keybindings, Action::NextHunk, Action::PreviousHunk),
+            "hunk",
+        ),
+        (
+            keybindings.primary_label_for_action(Action::ToggleReviewed),
+            "reviewed",
+        ),
+        (
+            keybindings.primary_label_for_action(Action::OpenEditor),
+            "open",
+        ),
+        (keybindings.primary_label_for_action(Action::Help), "help"),
+        (keybindings.primary_label_for_action(Action::Quit), "quit"),
+    ];
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(entries.len() * 3);
+    for (index, (key, label)) in entries.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled("  ".to_string(), dim));
+        }
+        spans.push(Span::styled(key.clone(), accent));
+        spans.push(Span::styled(format!(": {label}"), dim));
+    }
+    spans
+}
+
+/// Clip a styled span sequence to exactly `width` display columns: drop or
+/// partially clip spans past the limit, then pad with a trailing space span so
+/// the total width is exactly `width`. Preserves each kept span's style.
+fn fit_spans_to_width(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let mut result: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 1);
+    let mut used = 0usize;
+    for span in spans {
+        if used >= width {
+            break;
+        }
+        let span_width = display_width(&span.content);
+        if used + span_width <= width {
+            used += span_width;
+            result.push(span);
+        } else {
+            let remaining = width - used;
+            let clipped = slice_columns(&span.content, 0, remaining);
+            used += display_width(&clipped);
+            result.push(Span::styled(clipped, span.style));
+        }
+    }
+    if used < width {
+        result.push(Span::raw(" ".repeat(width - used)));
+    }
+    result
+}
+
+/// Count, across all files, how many distinct files contain at least one match
+/// for `query` and the total number of matching lines. Computed in the render
+/// layer so the footer can show "N matches in M files" without depending on the
+/// per-current-file search state owned by `AppState`. A line counts once even
+/// if the query occurs multiple times on it, matching the per-file match model.
+fn search_match_summary(files: &[DiffFileView], query: &str) -> (usize, usize) {
+    if query.is_empty() {
+        return (0, 0);
+    }
+    let mut total_lines = 0usize;
+    let mut files_with_matches = 0usize;
+    for file in files {
+        let mut file_hits = 0usize;
+        for line in file.right_lines.iter().chain(file.left_lines.iter()) {
+            if line.contains(query) {
+                file_hits += 1;
+            }
+        }
+        if file_hits > 0 {
+            files_with_matches += 1;
+            total_lines += file_hits;
+        }
+    }
+    (total_lines, files_with_matches)
 }
 
 /// Grouped keymap for the help overlay, rendered in place of the diff body.
@@ -1731,6 +1823,7 @@ fn render_header(
 /// the scroll/pane-offset/search status line.
 fn render_footer(
     app: &AppState,
+    files: &[DiffFileView],
     ctx: &RenderCtx<'_>,
     frame: &FrameLayoutCtx<'_>,
     first_visible_line: usize,
@@ -1742,6 +1835,7 @@ fn render_footer(
     let max_pane_offsets = frame.max_pane_offsets;
     let keybindings = ctx.keybindings;
     let search_status_text = app.search_status_text();
+    let search_query = app.active_search_query();
     let log_entries = if app.prefs.show_log {
         Some(app.log_entries())
     } else {
@@ -1768,10 +1862,12 @@ fn render_footer(
         }
     }
     lines.push(horizontal_rule(layout.columns));
-    lines.push(Line::from(fit_line(
-        &key_legend(keybindings),
-        layout.columns,
-    )));
+
+    // Styled legend: accent keys, dim labels, clipped/padded to the full width
+    // so the line obeys the exact-width invariant on narrow terminals.
+    let legend_spans = fit_spans_to_width(styled_key_legend(keybindings), layout.columns);
+    lines.push(Line::from(legend_spans));
+
     let mut status_parts = vec![format!(
         "rows {first_visible_line}-{last_visible_line}/{}",
         display_rows.len()
@@ -1791,9 +1887,21 @@ fn render_footer(
     if !search_status_text.is_empty() {
         status_parts.push(search_status_text);
     }
+    // Cross-file search indicator: "N matches in M files" while a query is
+    // applied (input-mode previews already surface through search_status_text).
+    if !search_query.is_empty() {
+        let (matches, file_count) = search_match_summary(files, search_query);
+        if matches > 0 {
+            status_parts.push(format!(
+                "{matches} match{} in {file_count} file{}",
+                if matches == 1 { "" } else { "es" },
+                if file_count == 1 { "" } else { "s" },
+            ));
+        }
+    }
     // Right-align the version tag; drop it if the status fills the width.
     let left = status_parts.join("  ");
-    let version = format!("scry v{}", env!("CARGO_PKG_VERSION"));
+    let version = version_tag();
     let status_line = if display_width(&left) + display_width(&version) < layout.columns {
         let pad = layout.columns - display_width(&left) - display_width(&version);
         format!("{left}{}{version}", " ".repeat(pad))
@@ -1939,6 +2047,7 @@ pub(crate) fn render_frame(
     }
     lines.extend(render_footer(
         app,
+        files,
         ctx,
         &frame_ctx,
         first_visible_line,
@@ -1959,7 +2068,8 @@ mod tests {
 
     use super::{
         RenderCtx, apply_range_emphasis, emphasis_char_range_in_window, format_pane_line,
-        match_ranges, render_frame, spans_from_styled_ranges, truncate_keep_tail,
+        match_ranges, render_frame, search_match_summary, spans_from_styled_ranges,
+        truncate_keep_tail, version_tag,
     };
     use crate::app::AppState;
     use crate::config::KeyBindings;
@@ -2440,6 +2550,39 @@ mod tests {
             get_pane_for_column(layout.right_pane_end_column + 1, &layout),
             None
         );
+    }
+
+    #[test]
+    fn search_match_summary_counts_lines_and_distinct_files() {
+        let files = vec![
+            snapshot_file(
+                "src/a.rs",
+                &["needle here", "no match"],
+                &["needle here", "another needle"],
+                &[1],
+            ),
+            snapshot_file("src/b.rs", &["plain"], &["plain"], &[]),
+            snapshot_file("src/c.rs", &["x"], &["has a needle too"], &[0]),
+        ];
+        // a.rs: right has 2 needle lines + left has 1 = 3; c.rs: 1. b.rs: 0.
+        let (matches, file_count) = search_match_summary(&files, "needle");
+        assert_eq!(file_count, 2, "two files contain the query");
+        assert_eq!(matches, 4, "four matching lines across both files");
+        // Empty query is a no-op.
+        assert_eq!(search_match_summary(&files, ""), (0, 0));
+    }
+
+    #[test]
+    fn version_tag_includes_build_hash_or_omits_parens() {
+        let tag = version_tag();
+        assert!(tag.starts_with("scry v"), "tag: {tag}");
+        // When a git hash is present it is shown in parens; otherwise no parens.
+        if env!("SCRY_GIT_DESCRIBE").is_empty() {
+            assert!(!tag.contains('('), "no parens without a hash: {tag}");
+        } else {
+            assert!(tag.ends_with(')'), "hash should be parenthesized: {tag}");
+            assert!(tag.contains(env!("SCRY_GIT_DESCRIBE")), "tag: {tag}");
+        }
     }
 
     #[test]
