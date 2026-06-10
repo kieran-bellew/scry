@@ -385,10 +385,7 @@ fn commit_overlay_lines(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_line_count);
     lines.push(Line::from(fit_line("", width)));
     lines.push(Line::styled(
-        fit_line(
-            "  COMMITS IN RANGE  (j/k: move, enter: apply, esc: close)",
-            width,
-        ),
+        fit_line("  COMMITS  (j/k: move, enter: review, esc: close)", width),
         Style::default()
             .fg(COLOR_TREE_DIRECTORY)
             .add_modifier(Modifier::BOLD),

@@ -80,12 +80,22 @@ struct ReviewSession<'a, B: Backend> {
 /// entry appears when the original comparison includes uncommitted changes
 /// ("working tree") or when the view is currently narrowed to one commit
 /// ("full range") — without it a scoped view would have no way back.
+/// Most recent commits offered when the comparison range itself is empty.
+const RECENT_COMMITS_LIMIT: usize = 50;
+
 fn build_commit_overlay_items(
     repo_root: &Path,
     original: &ResolvedComparison,
     commit_scoped: bool,
 ) -> Result<Vec<CommitListItem>> {
-    let commits = get_commits_in_range(repo_root, &original.base_commit, &original.head_commit)?;
+    let mut commits =
+        get_commits_in_range(repo_root, &original.base_commit, &original.head_commit)?;
+    // An --only-uncommitted comparison is HEAD..HEAD, so its range holds no
+    // commits and the overlay would show only the restore entry. Fall back to
+    // recent history from HEAD so `b` always offers something to scope into.
+    if commits.is_empty() {
+        commits = get_recent_commits(repo_root, &original.head_commit, RECENT_COMMITS_LIMIT)?;
+    }
     let mut items = Vec::with_capacity(commits.len() + 1);
     if original.includes_uncommitted || commit_scoped {
         let label = if original.includes_uncommitted {
