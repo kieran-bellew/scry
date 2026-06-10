@@ -45,9 +45,7 @@ use crate::{
         char_display_width, char_range_to_column_range, column_range_to_char_range, display_width,
         fit_line, normalize_content, pad_to_width, slice_columns,
     },
-    tree::{
-        TreeRow, build_tree_rows_collapsed, file_name, tree_row_for_file, tree_scroll_for_selection,
-    },
+    tree::{TreeRow, build_tree_rows_collapsed, file_name, tree_scroll_for_selection},
 };
 
 /// Scrollbar glyphs: a solid block for the thumb, a light vertical line for the
@@ -1978,11 +1976,14 @@ pub(crate) fn render_frame(
     } else {
         Vec::new()
     };
+    // The tree carries its own scroll offset (wheel-driven, kept in sync to
+    // reveal the selection on keyboard nav), so scrolling the tree never moves
+    // the open file. Clamp to the current row count in case it shrank.
     let tree_scroll = if tree_rows.is_empty() {
         0
     } else {
-        let selected_row = tree_row_for_file(&tree_rows, file_index).unwrap_or(0);
-        tree_scroll_for_selection(selected_row, tree_rows.len(), layout.body_line_count)
+        let max = tree_rows.len().saturating_sub(layout.body_line_count);
+        app.tree_scroll().min(max)
     };
     let max_scroll = display_rows.len().saturating_sub(layout.body_line_count);
     let clamped_scroll_offset = scroll_offset.min(max_scroll);

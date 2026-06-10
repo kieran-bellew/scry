@@ -244,6 +244,13 @@ pub(crate) struct AppState {
     drag_target: Option<DragTarget>,
     expanded_folds_by_file: Vec<HashSet<usize>>,
     pub(crate) collapsed_dirs: HashSet<String>,
+    /// Independent vertical scroll offset of the file tree (wheel-driven), so
+    /// scrolling the tree does not move the selected file. Kept in sync to keep
+    /// the selection visible when it changes via the keyboard.
+    tree_scroll: usize,
+    /// Last-rendered tree viewport height, cached from the terminal size on each
+    /// input event so selection-reveal can run where the height isn't available.
+    tree_viewport: usize,
     /// One-shot status message (action feedback); cleared on the next key.
     pub(crate) notice: Option<String>,
     /// Active full-screen modal (help / commit browser); captures all input.
@@ -285,6 +292,8 @@ impl AppState {
             drag_target: None,
             expanded_folds_by_file: vec![HashSet::new(); file_count],
             collapsed_dirs: HashSet::new(),
+            tree_scroll: 0,
+            tree_viewport: 0,
             notice: None,
             modal: Modal::None,
             log_entries: VecDeque::new(),
@@ -676,6 +685,42 @@ impl AppState {
         self.pane_offsets_by_file[file_index] = PaneOffsets::default();
         self.scroll_to_first_change(files);
         self.refresh_search_matches_for_current_file(files);
+        self.reveal_selected_in_tree(files);
+    }
+
+    /// Nudge `tree_scroll` the minimum needed to keep the selected file's row
+    /// visible after a selection change (keyboard nav, click, go-to-file). Free
+    /// wheel-scrolling is otherwise untouched, so scrolling the tree never moves
+    /// the open file.
+    pub(crate) fn reveal_selected_in_tree(&mut self, files: &[DiffFileView]) {
+        let visible = self.tree_viewport.max(1);
+        let tree_rows = build_tree_rows_collapsed(files, self.goto_filter(), &self.collapsed_dirs);
+        if tree_rows.is_empty() {
+            self.tree_scroll = 0;
+            return;
+        }
+        let selected_row = tree_row_for_file(&tree_rows, self.file_index).unwrap_or(0);
+        if selected_row < self.tree_scroll {
+            self.tree_scroll = selected_row;
+        } else if selected_row >= self.tree_scroll + visible {
+            self.tree_scroll = selected_row + 1 - visible;
+        }
+        let max = tree_rows.len().saturating_sub(visible);
+        self.tree_scroll = self.tree_scroll.min(max);
+    }
+
+    /// Scroll the file tree independently of the selection (mouse wheel). The
+    /// selected file and its diff are untouched.
+    fn scroll_tree(&mut self, delta: isize, files: &[DiffFileView]) {
+        let visible = self.tree_viewport.max(1);
+        let tree_rows = build_tree_rows_collapsed(files, self.goto_filter(), &self.collapsed_dirs);
+        let max = tree_rows.len().saturating_sub(visible) as isize;
+        self.tree_scroll = (self.tree_scroll as isize + delta).clamp(0, max) as usize;
+    }
+
+    /// Read-only access to the tree's vertical scroll offset (used by the renderer).
+    pub(crate) fn tree_scroll(&self) -> usize {
+        self.tree_scroll
     }
 
     /// The live go-to-file filter ("" when inactive) — filters the tree.
@@ -1201,6 +1246,7 @@ fn move_file(delta: isize, files: &[DiffFileView], app: &mut AppState) -> bool {
         app.clear_hunk_focus();
         app.pane_offsets_by_file[app.file_index] = PaneOffsets::default();
         app.scroll_to_first_change(files);
+        app.reveal_selected_in_tree(files);
         return true;
     }
 
@@ -1583,6 +1629,7 @@ pub(crate) fn handle_keypress(
     keybindings: &KeyBindings,
 ) -> Effect {
     app.notice = None;
+    app.tree_viewport = get_body_line_count(rows as usize);
 
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -1726,6 +1773,7 @@ pub(crate) fn handle_mouse(
         app.prefs.tree_width.get(),
         app.prefs.split_percent.get(),
     );
+    app.tree_viewport = layout.body_line_count;
 
     let row = mouse.row as usize;
     let column = mouse.column as usize;
@@ -1810,10 +1858,8 @@ pub(crate) fn handle_mouse(
         && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
     {
         let tree_rows = build_tree_rows_collapsed(files, app.goto_filter(), &app.collapsed_dirs);
-        let selected_row = tree_row_for_file(&tree_rows, app.file_index).unwrap_or(0);
-        let tree_scroll =
-            tree_scroll_for_selection(selected_row, tree_rows.len(), layout.body_line_count);
-        let clicked_row = tree_scroll + (row - layout.body_start_row);
+        // Map the click through the tree's own scroll offset (what the renderer drew).
+        let clicked_row = app.tree_scroll() + (row - layout.body_start_row);
         match tree_rows.get(clicked_row) {
             Some(TreeRow::File { file_index }) => app.select_file(*file_index, files),
             // Click a directory header to collapse/expand its files.
@@ -1841,9 +1887,9 @@ pub(crate) fn handle_mouse(
     match mouse.kind {
         MouseEventKind::ScrollUp => {
             if layout.tree_width > 0 && column < layout.tree_width {
-                // The tree has no independent scroll offset — it follows the
-                // selected file — so a wheel over it moves the file selection.
-                move_file(-1, files, app);
+                // Scroll the tree as its own list — selection and the open diff
+                // stay put.
+                app.scroll_tree(-(MOUSE_WHEEL_SCROLL_LINES as isize), files);
             } else if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                 if let Some(pane) = hovered_pane {
                     move_horizontal(
@@ -1861,7 +1907,7 @@ pub(crate) fn handle_mouse(
         }
         MouseEventKind::ScrollDown => {
             if layout.tree_width > 0 && column < layout.tree_width {
-                move_file(1, files, app);
+                app.scroll_tree(MOUSE_WHEEL_SCROLL_LINES as isize, files);
             } else if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                 if let Some(pane) = hovered_pane {
                     move_horizontal(
@@ -2073,6 +2119,8 @@ mod tests {
             drag_target: None,
             expanded_folds_by_file: vec![HashSet::new(), HashSet::new()],
             collapsed_dirs: HashSet::new(),
+            tree_scroll: 0,
+            tree_viewport: 0,
             notice: None,
             modal: super::Modal::None,
             log_entries: std::collections::VecDeque::new(),
@@ -2688,28 +2736,22 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheel_over_tree_moves_file_selection() {
+    fn mouse_wheel_over_tree_scrolls_tree_not_selection() {
         use super::MouseEventKind;
 
-        // A tall file so a leaked body wheel would change scroll_offset.
-        let lines: Vec<String> = (0..40).map(|index| format!("line {index}")).collect();
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let mut files = vec![
-            create_test_file(&refs, &refs),
-            create_test_file(&refs, &refs),
-            create_test_file(&refs, &refs),
-        ];
-        files[1].descriptor.display_path = "src/two.rs".to_string();
-        files[1].descriptor.head_path = Some("src/two.rs".to_string());
-        files[2].descriptor.display_path = "src/three.rs".to_string();
-        files[2].descriptor.head_path = Some("src/three.rs".to_string());
-        let mut app = AppState::new(3, vec![false, false, false], ViewMode::SideBySide);
+        // Enough files that the tree exceeds the body viewport and can scroll.
+        let mut files: Vec<DiffFileView> =
+            (0..30).map(|_| create_test_file(&["a"], &["a"])).collect();
+        for (index, file) in files.iter_mut().enumerate() {
+            file.descriptor.display_path = format!("src/file_{index:02}.rs");
+            file.descriptor.head_path = Some(format!("src/file_{index:02}.rs"));
+        }
+        let mut app = AppState::new(30, vec![false; 30], ViewMode::SideBySide);
         app.prefs.show_file_tree = true;
         app.prefs.tree_width = super::TreeWidth::new(30);
-        assert_eq!(app.file_index, 0);
 
-        // Wheel down inside the tree column (col 3 < tree_width) advances the
-        // file selection and does NOT scroll the diff body.
+        // Wheel down in the tree column scrolls the tree — selection and the
+        // open diff stay put.
         super::handle_mouse(
             mouse(MouseEventKind::ScrollDown, 5, 3),
             &files,
@@ -2718,12 +2760,14 @@ mod tests {
             24,
         );
         assert_eq!(
-            app.file_index, 1,
-            "wheel over tree should move file selection"
+            app.file_index, 0,
+            "tree wheel must not change the selection"
         );
         assert_eq!(app.scroll_offset, 0, "tree wheel must not scroll the body");
+        assert!(app.tree_scroll() > 0, "tree wheel should scroll the tree");
 
-        // Wheel up moves the selection back.
+        // Wheel back up moves toward the top.
+        let scrolled = app.tree_scroll();
         super::handle_mouse(
             mouse(MouseEventKind::ScrollUp, 5, 3),
             &files,
@@ -2731,7 +2775,22 @@ mod tests {
             80,
             24,
         );
-        assert_eq!(app.file_index, 0);
+        assert!(app.tree_scroll() < scrolled);
+
+        // Selecting a file off-screen reveals it. Selecting the last file
+        // scrolls the tree down to show it; then selecting the first scrolls
+        // back up — selection drives the offset, not the other way around.
+        app.select_file(files.len() - 1, &files);
+        let at_bottom = app.tree_scroll();
+        assert!(
+            at_bottom > 0,
+            "revealing the last file scrolls the tree down"
+        );
+        app.select_file(0, &files);
+        assert!(
+            app.tree_scroll() < at_bottom,
+            "revealing the first file scrolls the tree back up"
+        );
     }
 
     #[test]
