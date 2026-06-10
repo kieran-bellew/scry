@@ -85,6 +85,8 @@ pub(crate) enum Effect {
     BrowseCommits,
     /// Commit (or original-comparison entry) picked in the overlay.
     PickCommit(CommitListItem),
+    /// Return to the previously selected comparison scope.
+    ScopeBack,
     /// (file index, now-reviewed) — the loop persists the review store.
     ReviewToggled(usize, bool),
 }
@@ -1048,6 +1050,7 @@ impl AppState {
             }
             Action::ExportNotes => Effect::ExportNotes,
             Action::BrowseCommits => Effect::BrowseCommits,
+            Action::ScopeBack => Effect::ScopeBack,
         }
     }
 }
@@ -1322,6 +1325,12 @@ pub(crate) fn handle_keypress(
                 if matches!(keybindings.action_for_key(key), Some(Action::BrowseCommits)) {
                     app.modal = Modal::None;
                 }
+                // Back works from inside the picker too (the empty state keeps
+                // it open, so this is the only way to reach it there).
+                if matches!(keybindings.action_for_key(key), Some(Action::ScopeBack)) {
+                    app.modal = Modal::None;
+                    return Effect::ScopeBack;
+                }
             }
         }
         return Effect::None;
@@ -1335,6 +1344,7 @@ pub(crate) fn handle_keypress(
         return match keybindings.action_for_key(key) {
             Some(Action::Quit) => Effect::Quit,
             Some(Action::Refresh) => Effect::Refresh,
+            Some(Action::ScopeBack) => Effect::ScopeBack,
             _ => Effect::None,
         };
     }
@@ -2079,6 +2089,47 @@ mod tests {
         );
         assert!(app.commit_overlay_view().is_none());
         assert!(matches!(outcome, super::Effect::None));
+    }
+
+    #[test]
+    fn scope_back_dispatches_from_normal_mode_overlay_and_empty_state() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        // Normal mode: backspace requests a scope back.
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Backspace),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(matches!(outcome, super::Effect::ScopeBack));
+
+        // From inside the commit overlay: closes it and requests a scope back.
+        app.open_commit_overlay(commit_items(2));
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('-')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(app.commit_overlay_view().is_none());
+        assert!(matches!(outcome, super::Effect::ScopeBack));
+
+        // Empty file list (the empty state): still dispatches.
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Backspace),
+            &[],
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(matches!(outcome, super::Effect::ScopeBack));
     }
 
     #[test]

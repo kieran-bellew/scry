@@ -64,6 +64,9 @@ struct ReviewSession<'a, B: Backend> {
     current_comparison: ResolvedComparison,
     original_comparison: ResolvedComparison,
     commit_scoped: bool,
+    /// Previously applied scopes, newest last — backspace/- pops back through
+    /// them like a browser history.
+    scope_history: Vec<(ResolvedComparison, bool)>,
     review_store: ReviewStore,
     note_store: NoteStore,
     keybindings: &'a KeyBindings,
@@ -76,13 +79,13 @@ struct ReviewSession<'a, B: Backend> {
     app: AppState,
 }
 
+/// Most recent commits offered when the comparison range itself is empty.
+const RECENT_COMMITS_LIMIT: usize = 50;
+
 /// Overlay rows for the original comparison range. The synthetic restore
 /// entry appears when the original comparison includes uncommitted changes
 /// ("working tree") or when the view is currently narrowed to one commit
 /// ("full range") — without it a scoped view would have no way back.
-/// Most recent commits offered when the comparison range itself is empty.
-const RECENT_COMMITS_LIMIT: usize = 50;
-
 fn build_commit_overlay_items(
     repo_root: &Path,
     original: &ResolvedComparison,
@@ -372,6 +375,7 @@ where
                                 }
                             }
                             Effect::PickCommit(picked) => self.apply_commit_pick(picked),
+                            Effect::ScopeBack => self.scope_back(),
                         }
                     }
                     Event::Mouse(mouse) => {
@@ -486,8 +490,14 @@ where
                 return;
             }
         };
-        match self.apply_scope(&new_comparison) {
+        // Restoring the original may land on a clean tree (the empty state
+        // handles it); scoping into a commit still refuses an empty diff.
+        let allow_empty = !scoped;
+        match self.apply_scope(&new_comparison, allow_empty) {
             Ok(true) => {
+                // Remember where we were so backspace/- can return to it.
+                self.scope_history
+                    .push((self.current_comparison.clone(), self.commit_scoped));
                 self.commit_scoped = scoped;
                 self.current_comparison = new_comparison;
                 // New file set: cached styled ranges are index-keyed, now stale.
@@ -500,6 +510,33 @@ where
             }
             Err(error) => {
                 let notice = format!("scope switch failed: {error:#}");
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+            }
+        }
+    }
+
+    /// Pop the scope history and return to the previously selected comparison
+    /// (browser-back semantics for `b` commit scoping).
+    fn scope_back(&mut self) {
+        let Some((previous, scoped)) = self.scope_history.pop() else {
+            self.app.notice = Some("no previous scope".to_string());
+            return;
+        };
+        match self.apply_scope(&previous, true) {
+            Ok(_) => {
+                self.commit_scoped = scoped;
+                self.current_comparison = previous;
+                self.highlight_cache.borrow_mut().invalidate();
+                self.app.push_log(format!(
+                    "scope: back to {}",
+                    self.current_comparison.summary
+                ));
+            }
+            Err(error) => {
+                // Restore the entry so a transient failure isn't destructive.
+                self.scope_history.push((previous, scoped));
+                let notice = format!("scope back failed: {error:#}");
                 self.app.push_log(notice.clone());
                 self.app.notice = Some(notice);
             }
@@ -606,12 +643,18 @@ where
 
     /// Re-scope the review to `new_comparison`: rebuild the file views, reload
     /// the comparison-keyed review and note stores, and reset the app state
-    /// (preserving view prefs via `AppState::rebuilt`). Returns false — leaving
-    /// everything untouched — when the new scope has no changed files, so the
-    /// user is never stranded on an empty view.
-    fn apply_scope(&mut self, new_comparison: &ResolvedComparison) -> Result<bool> {
+    /// (preserving view prefs via `AppState::rebuilt`). Unless `allow_empty`,
+    /// returns false — leaving everything untouched — when the new scope has no
+    /// changed files, so scoping *into* an empty commit is refused; going back
+    /// or restoring passes `allow_empty` because the empty state (banner +
+    /// recent-commit picker) handles a clean tree gracefully.
+    fn apply_scope(
+        &mut self,
+        new_comparison: &ResolvedComparison,
+        allow_empty: bool,
+    ) -> Result<bool> {
         let new_files = (self.rebuild)(new_comparison)?;
-        if new_files.is_empty() {
+        if new_files.is_empty() && !allow_empty {
             return Ok(false);
         }
         self.review_store = ReviewStore::load(self.repo_root, new_comparison)?;
@@ -722,6 +765,7 @@ pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<
             original_comparison: comparison.clone(),
             current_comparison: comparison.clone(),
             commit_scoped: false,
+            scope_history: Vec::new(),
             review_store,
             note_store,
             keybindings: &keybindings,

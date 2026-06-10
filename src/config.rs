@@ -45,6 +45,7 @@ pub(crate) enum Action {
     AddNote,
     ExportNotes,
     BrowseCommits,
+    ScopeBack,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -206,6 +207,10 @@ impl Default for KeyBindings {
         bindings_by_action.insert(Action::AddNote, parse_default_bindings(&["c"]));
         bindings_by_action.insert(Action::ExportNotes, parse_default_bindings(&["ctrl-n"]));
         bindings_by_action.insert(Action::BrowseCommits, parse_default_bindings(&["b"]));
+        bindings_by_action.insert(
+            Action::ScopeBack,
+            parse_default_bindings(&["backspace", "-"]),
+        );
 
         Self { bindings_by_action }
     }
@@ -291,6 +296,7 @@ const ACTION_ORDER: &[Action] = &[
     Action::AddNote,
     Action::ExportNotes,
     Action::BrowseCommits,
+    Action::ScopeBack,
 ];
 
 fn default_config_path() -> Option<PathBuf> {
@@ -413,6 +419,7 @@ fn parse_action(name: &str) -> Result<Action> {
         "add_note" => Ok(Action::AddNote),
         "export_notes" => Ok(Action::ExportNotes),
         "browse_commits" => Ok(Action::BrowseCommits),
+        "scope_back" => Ok(Action::ScopeBack),
         _ => bail!("{name}"),
     }
 }
@@ -433,6 +440,15 @@ fn parse_default_bindings(values: &[&str]) -> Vec<KeyBinding> {
 }
 
 fn parse_key_binding(value: &str) -> Result<KeyBinding> {
+    // '-' doubles as the modifier separator, so a lone "-" (the scope-back
+    // default) would otherwise split into two empty segments.
+    if value.trim() == "-" {
+        return Ok(KeyBinding {
+            code: KeyCode::Char('-'),
+            modifiers: KeyModifiers::empty(),
+        });
+    }
+
     let mut modifiers = KeyModifiers::empty();
     let mut key_part = None;
 

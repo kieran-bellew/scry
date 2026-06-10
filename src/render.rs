@@ -293,6 +293,7 @@ pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'s
                     label(Action::BrowseCommits),
                     "browse commits in the comparison range",
                 ),
+                (label(Action::ScopeBack), "back to the previous scope"),
             ],
         ),
         (
