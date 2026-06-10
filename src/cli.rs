@@ -15,6 +15,7 @@ const DEFAULT_HEAD_REF: &str = "HEAD";
 #[derive(Parser, Debug)]
 #[command(
     name = "scry",
+    version,
     about = "Shows side-by-side file content for a git diff in an interactive terminal UI.",
     after_help = r#"Examples:
   scry
@@ -31,10 +32,11 @@ const DEFAULT_HEAD_REF: &str = "HEAD";
   scry --config ~/.config/scry/config.toml
 
 Key bindings:
-  h / left-arrow   previous file
-  l / right-arrow  next file
+  h / left / shift-tab   previous file
+  l / right / tab        next file
   j / down-arrow   scroll down
   k / up-arrow     scroll up
+  ] / [            next / previous hunk
   ctrl-d           page down
   ctrl-u           page up
   g / home         top of file
@@ -51,8 +53,10 @@ Key bindings:
   c                add a note at the visible line (ctrl-n exports all)
   o                open the current file in $EDITOR at the visible line
   y                copy the current file path to the clipboard
-  t                fuzzy go-to-file (type to filter, enter to jump)
-  b                browse commits in the comparison range (enter applies)
+  f / t            fuzzy go-to-file (type to filter, enter to jump)
+  b                browse commits (recent commits when the range is empty)
+  backspace / -    back to the previously selected commit scope
+  ?                help overlay (scrolls when taller than the screen)
   R                refresh the diff
   q                quit
 
