@@ -616,16 +616,34 @@ impl KeyBindings {
     }
 }
 
-/// A `[keybindings]` value as it appears on disk: a single key string
-/// (`next_file = "l"`). The key-string grammar itself is still parsed by
-/// [`parse_key_binding`]. B3 extends this to also accept an array of keys.
+/// Sentinel string that unbinds an action's default keys: `next_file = "none"`.
+const UNBIND_SENTINEL: &str = "none";
+
+/// A `[keybindings]` value as it appears on disk: either a single key string
+/// (`next_file = "l"`) or an array of key strings (`next_file = ["l", "tab"]`),
+/// each binding the action to one key. The key-string grammar itself is still
+/// parsed by [`parse_key_binding`].
+///
+/// An action is *unbound* (its default keys removed, mapping to nothing) by the
+/// `"none"` sentinel string or an empty array `[]`.
 #[derive(Debug, Deserialize)]
-#[serde(transparent)]
-struct RawBinding(String);
+#[serde(untagged)]
+enum RawBinding {
+    One(String),
+    Many(Vec<String>),
+}
 
 impl RawBinding {
     fn parse_bindings(&self) -> Result<Vec<KeyBinding>> {
-        Ok(vec![parse_key_binding(&self.0)?])
+        let keys: Vec<&str> = match self {
+            // A lone "none" string unbinds the action.
+            RawBinding::One(value) if value == UNBIND_SENTINEL => return Ok(Vec::new()),
+            RawBinding::One(value) => vec![value.as_str()],
+            // An empty array also unbinds the action.
+            RawBinding::Many(values) => values.iter().map(String::as_str).collect(),
+        };
+
+        keys.iter().map(|key| parse_key_binding(key)).collect()
     }
 }
 
@@ -1006,6 +1024,105 @@ mod tests {
         assert!(
             error.to_string().contains("unknown keybinding action"),
             "error should name the bad action: {error}"
+        );
+    }
+
+    #[test]
+    fn array_binds_multiple_keys_to_one_action() {
+        let mut bindings = KeyBindings::default();
+        apply_config(
+            &mut bindings,
+            &mut UiConfig::default(),
+            r#"
+            [keybindings]
+            next_file = ["l", "right", "tab"]
+            "#,
+        )
+        .expect("array binding should parse");
+
+        for code in [KeyCode::Char('l'), KeyCode::Right, KeyCode::Tab] {
+            assert_eq!(
+                bindings.action_for_key(key(code, KeyModifiers::empty())),
+                Some(Action::NextFile),
+                "{code:?} should map to NextFile"
+            );
+        }
+    }
+
+    #[test]
+    fn none_sentinel_unbinds_an_action() {
+        let mut bindings = KeyBindings::default();
+        // 'q' is the default Quit binding.
+        assert_eq!(
+            bindings.action_for_key(key(KeyCode::Char('q'), KeyModifiers::empty())),
+            Some(Action::Quit)
+        );
+
+        apply_config(
+            &mut bindings,
+            &mut UiConfig::default(),
+            r#"
+            [keybindings]
+            quit = "none"
+            "#,
+        )
+        .expect("none sentinel should parse");
+
+        assert_eq!(
+            bindings.action_for_key(key(KeyCode::Char('q'), KeyModifiers::empty())),
+            None,
+            "quit should be unbound"
+        );
+        assert_eq!(
+            bindings.action_for_key(key(KeyCode::Char('Q'), KeyModifiers::SHIFT)),
+            None,
+            "the secondary quit key should be unbound too"
+        );
+    }
+
+    #[test]
+    fn empty_array_unbinds_an_action() {
+        let mut bindings = KeyBindings::default();
+        apply_config(
+            &mut bindings,
+            &mut UiConfig::default(),
+            r#"
+            [keybindings]
+            quit = []
+            "#,
+        )
+        .expect("empty array should parse");
+
+        assert_eq!(
+            bindings.action_for_key(key(KeyCode::Char('q'), KeyModifiers::empty())),
+            None,
+            "empty array should unbind quit"
+        );
+    }
+
+    #[test]
+    fn array_binding_steals_keys_from_other_actions() {
+        let mut bindings = KeyBindings::default();
+        // 'j' defaults to ScrollDown; rebinding it (via an array) to PageDown
+        // must remove it from ScrollDown.
+        apply_config(
+            &mut bindings,
+            &mut UiConfig::default(),
+            r#"
+            [keybindings]
+            page_down = ["j", "J"]
+            "#,
+        )
+        .expect("array binding should parse");
+
+        assert_eq!(
+            bindings.action_for_key(key(KeyCode::Char('j'), KeyModifiers::empty())),
+            Some(Action::PageDown)
+        );
+        // ScrollDown keeps its other default ('down') but loses 'j'.
+        assert_eq!(
+            bindings.action_for_key(key(KeyCode::Down, KeyModifiers::empty())),
+            Some(Action::ScrollDown)
         );
     }
 }
