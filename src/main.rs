@@ -3,7 +3,7 @@
 
 fn main() {
     if let Err(error) = scry::run() {
-        eprintln!("scry failed: {error}");
+        eprintln!("scry failed: {error:#}");
         std::process::exit(1);
     }
 }
