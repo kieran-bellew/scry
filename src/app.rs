@@ -40,17 +40,15 @@ const MOUSE_WHEEL_HORIZONTAL_COLUMNS: usize = 8;
 
 /// What a mouse drag is currently manipulating: a resizable divider, or the
 /// body scrollbar thumb. `ScrollbarThumb` is the seam Lane C's scrollbar (C5)
-/// uses — its render sets this target on mousedown over the thumb, and the drag
-/// arm here maps the pointer's body row to a scroll offset.
+/// uses — `handle_mouse` sets this target on a mousedown over the thumb, and
+/// the drag arm here maps the pointer's body row to a scroll offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DragTarget {
     TreeDivider,
     PaneDivider,
-    /// Dragging the vertical scrollbar thumb in the body region. The only
-    /// non-test constructor is [`AppState::begin_scrollbar_drag`], which Lane
-    /// C's scrollbar render (C5) calls on a thumb mousedown — that render isn't
-    /// on this branch yet, so allow the dead-code lint until it lands.
-    #[allow(dead_code)]
+    /// Dragging the vertical scrollbar thumb in the body region. Constructed by
+    /// [`AppState::begin_scrollbar_drag`], called from `handle_mouse` when a
+    /// left mousedown lands on the body scrollbar thumb.
     ScrollbarThumb,
 }
 
@@ -502,11 +500,9 @@ impl AppState {
         }
     }
 
-    /// Begin dragging the body scrollbar thumb (Lane C's scrollbar calls this
-    /// on mousedown over the thumb). The drag arm in `handle_mouse` then maps
-    /// pointer rows to scroll offsets until the button is released.
-    // Called by Lane C's scrollbar render (C5), which isn't on this branch yet.
-    #[allow(dead_code)]
+    /// Begin dragging the body scrollbar thumb. Called from `handle_mouse` on a
+    /// left mousedown that lands on the thumb. The drag arm in `handle_mouse`
+    /// then maps pointer rows to scroll offsets until the button is released.
     pub(crate) fn begin_scrollbar_drag(&mut self) {
         self.drag_target = Some(DragTarget::ScrollbarThumb);
     }
@@ -1158,6 +1154,51 @@ fn max_scroll_for_current_file(files: &[DiffFileView], app: &AppState, rows: u16
     display_rows.len().saturating_sub(body_line_count)
 }
 
+/// Body-relative `[start, start+len)` row range of the vertical scrollbar
+/// thumb, or `None` when the content fits (no scrollbar drawn).
+///
+/// Mirrors `render::scrollbar_thumb_range` for the body case, where the track
+/// length equals the visible row count (`body_line_count`). The render function
+/// is module-private, so the hit-test reproduces its formula here; see the
+/// task report's blocker note — promoting `scrollbar_thumb_range` to
+/// `pub(crate)` would let this call it directly instead.
+fn body_scrollbar_thumb_range(
+    body_line_count: usize,
+    total_rows: usize,
+    scroll_offset: usize,
+) -> Option<(usize, usize)> {
+    let track_len = body_line_count;
+    let visible_rows = body_line_count;
+    if track_len == 0 || total_rows <= visible_rows || visible_rows == 0 {
+        return None;
+    }
+    let max_scroll = total_rows - visible_rows;
+    let thumb_len = ((visible_rows * track_len) / total_rows).clamp(1, track_len);
+    let scroll_span = track_len - thumb_len;
+    let thumb_start = (scroll_offset * scroll_span + max_scroll / 2) / max_scroll;
+    Some((thumb_start.min(scroll_span), thumb_len))
+}
+
+/// True when a left mousedown at body-relative `body_row` and terminal
+/// `column` lands on the body scrollbar thumb. The scrollbar occupies the
+/// rightmost terminal column (`columns - 1`).
+fn body_scrollbar_thumb_hit(
+    column: usize,
+    body_row: usize,
+    columns: usize,
+    body_line_count: usize,
+    total_rows: usize,
+    scroll_offset: usize,
+) -> bool {
+    if columns < 2 || column != columns - 1 {
+        return false;
+    }
+    match body_scrollbar_thumb_range(body_line_count, total_rows, scroll_offset) {
+        Some((start, len)) => body_row >= start && body_row < start + len,
+        None => false,
+    }
+}
+
 fn move_file(delta: isize, files: &[DiffFileView], app: &mut AppState) -> bool {
     let max_index = files.len().saturating_sub(1) as isize;
     let next_index = (app.file_index as isize + delta).clamp(0, max_index) as usize;
@@ -1732,6 +1773,22 @@ pub(crate) fn handle_mouse(
         MouseEventKind::Down(MouseButton::Left)
             if row >= layout.body_start_row && row <= layout.body_end_row =>
         {
+            // Grab the scrollbar thumb: a mousedown in the rightmost column
+            // whose body row falls inside the drawn thumb starts a drag. Checked
+            // before the dividers so the rightmost column always wins.
+            let body_row = row - layout.body_start_row;
+            let total_rows = app.current_display_rows(files).len();
+            if body_scrollbar_thumb_hit(
+                column,
+                body_row,
+                layout.columns,
+                layout.body_line_count,
+                total_rows,
+                app.scroll_offset,
+            ) {
+                app.begin_scrollbar_drag();
+                return Effect::None;
+            }
             // Grab a divider: the tree separator column, or the pane
             // separator gap in side-by-side view.
             if layout.tree_width > 0 && column == layout.tree_width {
@@ -2687,5 +2744,65 @@ mod tests {
             80,
             24,
         );
+    }
+
+    #[test]
+    fn thumb_hit_is_rightmost_column_inside_range() {
+        // 100 rows of content, 10 visible: thumb starts at the track top when
+        // not scrolled.
+        assert!(super::body_scrollbar_thumb_hit(79, 0, 80, 10, 100, 0));
+        // Wrong column (not the rightmost) misses.
+        assert!(!super::body_scrollbar_thumb_hit(40, 0, 80, 10, 100, 0));
+        // A row below the thumb misses.
+        assert!(!super::body_scrollbar_thumb_hit(79, 9, 80, 10, 100, 0));
+        // Content fits the viewport: no scrollbar, so nothing hits.
+        assert!(!super::body_scrollbar_thumb_hit(79, 0, 80, 10, 8, 0));
+    }
+
+    #[test]
+    fn thumb_mousedown_enters_scrollbar_drag() {
+        use super::{DragTarget, MouseButton, MouseEventKind};
+
+        let lines: Vec<String> = (0..60).map(|index| format!("line {index}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let files = vec![create_test_file(&refs, &refs)];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+
+        assert_eq!(app.drag_target, None);
+
+        // body_start_row is 3 (2 header rows + the divider); at scroll 0 the
+        // thumb sits at body_row 0. Column 79 is the rightmost (scrollbar)
+        // column for an 80-wide terminal.
+        super::handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 3, 79),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.drag_target,
+            Some(DragTarget::ScrollbarThumb),
+            "mousedown on the thumb should begin a scrollbar drag"
+        );
+
+        // A subsequent drag toward the bottom moves the scroll, and mouseup
+        // ends the drag.
+        super::handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 200, 79),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.scroll_offset > 0);
+        super::handle_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 200, 79),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(app.drag_target, None);
     }
 }
