@@ -48,6 +48,285 @@ pub(crate) enum Action {
     ScopeBack,
 }
 
+/// One row of the single source of truth for keybindable actions: the
+/// canonical config name, the built-in default key(s), and the help text.
+///
+/// [`ACTIONS`] holds one row per [`Action`] variant. The defaults
+/// ([`KeyBindings::default`]), the config parser ([`parse_action`]), and the
+/// key-lookup precedence ([`KeyBindings::action_for_key`]) are all derived from
+/// this table rather than maintained as separate hand-synced lists.
+pub(crate) struct ActionMeta {
+    pub(crate) action: Action,
+    /// Canonical name used in the `[keybindings]` config section.
+    pub(crate) name: &'static str,
+    /// Default key binding(s), in priority order (first is the primary label).
+    pub(crate) default_keys: &'static [&'static str],
+    /// Help text shown in the help overlay. Consumed by the help-rendering
+    /// items that build on this table; only the tests read it today.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) help: &'static str,
+}
+
+impl Action {
+    /// Look up this action's metadata row in [`ACTIONS`].
+    ///
+    /// The `match` is exhaustive on purpose: adding an [`Action`] variant
+    /// without a corresponding [`ACTIONS`] row is a compile error, which keeps
+    /// the enum and the table in lock-step. The returned index points into
+    /// [`ACTIONS`], where the row's `action` field equals `self`.
+    const fn meta_index(self) -> usize {
+        match self {
+            Action::Quit => 0,
+            Action::PreviousFile => 1,
+            Action::NextFile => 2,
+            Action::ScrollUp => 3,
+            Action::ScrollDown => 4,
+            Action::PageUp => 5,
+            Action::PageDown => 6,
+            Action::Top => 7,
+            Action::Bottom => 8,
+            Action::Search => 9,
+            Action::NextMatch => 10,
+            Action::PreviousMatch => 11,
+            Action::NextHunk => 12,
+            Action::PreviousHunk => 13,
+            Action::ToggleReviewed => 14,
+            Action::Refresh => 15,
+            Action::ToggleView => 16,
+            Action::ToggleTree => 17,
+            Action::ToggleFolds => 18,
+            Action::OpenEditor => 19,
+            Action::CopyPath => 20,
+            Action::GotoFile => 21,
+            Action::Help => 22,
+            Action::ExpandFold => 23,
+            Action::TreeNarrower => 24,
+            Action::TreeWider => 25,
+            Action::SplitLeft => 26,
+            Action::SplitRight => 27,
+            Action::ToggleLog => 28,
+            Action::AddNote => 29,
+            Action::ExportNotes => 30,
+            Action::BrowseCommits => 31,
+            Action::ScopeBack => 32,
+        }
+    }
+
+    /// The metadata row for this action. Reserved for table-driven help and
+    /// label rendering; only the tests use it today.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn meta(self) -> &'static ActionMeta {
+        &ACTIONS[self.meta_index()]
+    }
+}
+
+/// Single source of truth for every keybindable action.
+///
+/// Row order is the precedence order used by [`KeyBindings::action_for_key`]
+/// and the help overlay. Each row's index must match the
+/// [`Action::meta_index`] mapping above; the `meta_index_round_trips` test
+/// guards this invariant.
+pub(crate) const ACTIONS: &[ActionMeta] = &[
+    ActionMeta {
+        action: Action::Quit,
+        name: "quit",
+        default_keys: &["q", "Q"],
+        help: "quit",
+    },
+    ActionMeta {
+        action: Action::PreviousFile,
+        name: "previous_file",
+        default_keys: &["h", "left", "backtab"],
+        help: "previous file",
+    },
+    ActionMeta {
+        action: Action::NextFile,
+        name: "next_file",
+        default_keys: &["l", "right", "tab"],
+        help: "next file",
+    },
+    ActionMeta {
+        action: Action::ScrollUp,
+        name: "scroll_up",
+        default_keys: &["k", "up"],
+        help: "scroll up",
+    },
+    ActionMeta {
+        action: Action::ScrollDown,
+        name: "scroll_down",
+        default_keys: &["j", "down"],
+        help: "scroll down",
+    },
+    ActionMeta {
+        action: Action::PageUp,
+        name: "page_up",
+        default_keys: &["ctrl-u", "pageup"],
+        help: "page up",
+    },
+    ActionMeta {
+        action: Action::PageDown,
+        name: "page_down",
+        default_keys: &["ctrl-d", "pagedown"],
+        help: "page down",
+    },
+    ActionMeta {
+        action: Action::Top,
+        name: "top",
+        default_keys: &["g", "home"],
+        help: "top of file",
+    },
+    ActionMeta {
+        action: Action::Bottom,
+        name: "bottom",
+        default_keys: &["G", "end"],
+        help: "bottom of file",
+    },
+    ActionMeta {
+        action: Action::Search,
+        name: "search",
+        default_keys: &["/"],
+        help: "search in diff",
+    },
+    ActionMeta {
+        action: Action::NextMatch,
+        name: "next_match",
+        default_keys: &["n"],
+        help: "next match",
+    },
+    ActionMeta {
+        action: Action::PreviousMatch,
+        name: "previous_match",
+        default_keys: &["N"],
+        help: "previous match",
+    },
+    ActionMeta {
+        action: Action::NextHunk,
+        name: "next_hunk",
+        default_keys: &["]", "}"],
+        help: "next hunk",
+    },
+    ActionMeta {
+        action: Action::PreviousHunk,
+        name: "previous_hunk",
+        default_keys: &["[", "{"],
+        help: "previous hunk",
+    },
+    ActionMeta {
+        action: Action::ToggleReviewed,
+        name: "toggle_reviewed",
+        default_keys: &["r"],
+        help: "toggle reviewed (advances to next unreviewed)",
+    },
+    ActionMeta {
+        action: Action::Refresh,
+        name: "refresh",
+        default_keys: &["R"],
+        help: "refresh the diff",
+    },
+    ActionMeta {
+        action: Action::ToggleView,
+        name: "toggle_view",
+        default_keys: &["s"],
+        help: "toggle unified / side-by-side view",
+    },
+    ActionMeta {
+        action: Action::ToggleTree,
+        name: "toggle_tree",
+        default_keys: &["e"],
+        help: "toggle the file tree",
+    },
+    ActionMeta {
+        action: Action::ToggleFolds,
+        name: "toggle_folds",
+        default_keys: &["z"],
+        help: "toggle folds",
+    },
+    ActionMeta {
+        action: Action::OpenEditor,
+        name: "open_editor",
+        default_keys: &["o"],
+        help: "open file in editor at visible line",
+    },
+    ActionMeta {
+        action: Action::CopyPath,
+        name: "copy_path",
+        default_keys: &["y"],
+        help: "copy file path",
+    },
+    ActionMeta {
+        action: Action::GotoFile,
+        name: "goto_file",
+        default_keys: &["f", "t"],
+        help: "fuzzy go-to-file",
+    },
+    ActionMeta {
+        action: Action::Help,
+        name: "help",
+        default_keys: &["?"],
+        help: "show help",
+    },
+    ActionMeta {
+        action: Action::ExpandFold,
+        name: "expand_fold",
+        default_keys: &["enter"],
+        help: "expand fold",
+    },
+    ActionMeta {
+        action: Action::TreeNarrower,
+        name: "tree_narrower",
+        default_keys: &["<"],
+        help: "make the tree narrower",
+    },
+    ActionMeta {
+        action: Action::TreeWider,
+        name: "tree_wider",
+        default_keys: &[">"],
+        help: "make the tree wider",
+    },
+    ActionMeta {
+        action: Action::SplitLeft,
+        name: "split_left",
+        default_keys: &["alt-left"],
+        help: "move the split left",
+    },
+    ActionMeta {
+        action: Action::SplitRight,
+        name: "split_right",
+        default_keys: &["alt-right"],
+        help: "move the split right",
+    },
+    ActionMeta {
+        action: Action::ToggleLog,
+        name: "toggle_log",
+        default_keys: &["L"],
+        help: "toggle the log",
+    },
+    ActionMeta {
+        action: Action::AddNote,
+        name: "add_note",
+        default_keys: &["c"],
+        help: "add a note",
+    },
+    ActionMeta {
+        action: Action::ExportNotes,
+        name: "export_notes",
+        default_keys: &["ctrl-n"],
+        help: "export notes",
+    },
+    ActionMeta {
+        action: Action::BrowseCommits,
+        name: "browse_commits",
+        default_keys: &["b"],
+        help: "browse commits in the comparison range",
+    },
+    ActionMeta {
+        action: Action::ScopeBack,
+        name: "scope_back",
+        default_keys: &["backspace", "-"],
+        help: "back to the previous scope",
+    },
+];
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct KeyBinding {
     code: KeyCode,
@@ -161,56 +440,10 @@ pub(crate) struct KeyBindings {
 
 impl Default for KeyBindings {
     fn default() -> Self {
-        let mut bindings_by_action = HashMap::new();
-
-        bindings_by_action.insert(Action::Quit, parse_default_bindings(&["q", "Q"]));
-        bindings_by_action.insert(
-            Action::PreviousFile,
-            parse_default_bindings(&["h", "left", "backtab"]),
-        );
-        bindings_by_action.insert(
-            Action::NextFile,
-            parse_default_bindings(&["l", "right", "tab"]),
-        );
-        bindings_by_action.insert(Action::ScrollUp, parse_default_bindings(&["k", "up"]));
-        bindings_by_action.insert(Action::ScrollDown, parse_default_bindings(&["j", "down"]));
-        bindings_by_action.insert(
-            Action::PageUp,
-            parse_default_bindings(&["ctrl-u", "pageup"]),
-        );
-        bindings_by_action.insert(
-            Action::PageDown,
-            parse_default_bindings(&["ctrl-d", "pagedown"]),
-        );
-        bindings_by_action.insert(Action::Top, parse_default_bindings(&["g", "home"]));
-        bindings_by_action.insert(Action::Bottom, parse_default_bindings(&["G", "end"]));
-        bindings_by_action.insert(Action::Search, parse_default_bindings(&["/"]));
-        bindings_by_action.insert(Action::NextMatch, parse_default_bindings(&["n"]));
-        bindings_by_action.insert(Action::PreviousMatch, parse_default_bindings(&["N"]));
-        bindings_by_action.insert(Action::NextHunk, parse_default_bindings(&["]", "}"]));
-        bindings_by_action.insert(Action::PreviousHunk, parse_default_bindings(&["[", "{"]));
-        bindings_by_action.insert(Action::ToggleReviewed, parse_default_bindings(&["r"]));
-        bindings_by_action.insert(Action::Refresh, parse_default_bindings(&["R"]));
-        bindings_by_action.insert(Action::ToggleView, parse_default_bindings(&["s"]));
-        bindings_by_action.insert(Action::ToggleTree, parse_default_bindings(&["e"]));
-        bindings_by_action.insert(Action::ToggleFolds, parse_default_bindings(&["z"]));
-        bindings_by_action.insert(Action::OpenEditor, parse_default_bindings(&["o"]));
-        bindings_by_action.insert(Action::CopyPath, parse_default_bindings(&["y"]));
-        bindings_by_action.insert(Action::GotoFile, parse_default_bindings(&["f", "t"]));
-        bindings_by_action.insert(Action::Help, parse_default_bindings(&["?"]));
-        bindings_by_action.insert(Action::ExpandFold, parse_default_bindings(&["enter"]));
-        bindings_by_action.insert(Action::TreeNarrower, parse_default_bindings(&["<"]));
-        bindings_by_action.insert(Action::TreeWider, parse_default_bindings(&[">"]));
-        bindings_by_action.insert(Action::SplitLeft, parse_default_bindings(&["alt-left"]));
-        bindings_by_action.insert(Action::SplitRight, parse_default_bindings(&["alt-right"]));
-        bindings_by_action.insert(Action::ToggleLog, parse_default_bindings(&["L"]));
-        bindings_by_action.insert(Action::AddNote, parse_default_bindings(&["c"]));
-        bindings_by_action.insert(Action::ExportNotes, parse_default_bindings(&["ctrl-n"]));
-        bindings_by_action.insert(Action::BrowseCommits, parse_default_bindings(&["b"]));
-        bindings_by_action.insert(
-            Action::ScopeBack,
-            parse_default_bindings(&["backspace", "-"]),
-        );
+        let bindings_by_action = ACTIONS
+            .iter()
+            .map(|meta| (meta.action, parse_default_bindings(meta.default_keys)))
+            .collect();
 
         Self { bindings_by_action }
     }
@@ -247,7 +480,7 @@ impl KeyBindings {
     }
 
     pub(crate) fn action_for_key(&self, key: KeyEvent) -> Option<Action> {
-        ACTION_ORDER.iter().copied().find(|action| {
+        ACTIONS.iter().map(|meta| meta.action).find(|action| {
             self.bindings_by_action
                 .get(action)
                 .is_some_and(|bindings| bindings.iter().any(|binding| binding.matches(key)))
@@ -262,42 +495,6 @@ impl KeyBindings {
             .unwrap_or_else(|| "?".to_string())
     }
 }
-
-const ACTION_ORDER: &[Action] = &[
-    Action::Quit,
-    Action::PreviousFile,
-    Action::NextFile,
-    Action::ScrollUp,
-    Action::ScrollDown,
-    Action::PageUp,
-    Action::PageDown,
-    Action::Top,
-    Action::Bottom,
-    Action::Search,
-    Action::NextMatch,
-    Action::PreviousMatch,
-    Action::NextHunk,
-    Action::PreviousHunk,
-    Action::ToggleReviewed,
-    Action::Refresh,
-    Action::ToggleView,
-    Action::ToggleTree,
-    Action::ToggleFolds,
-    Action::OpenEditor,
-    Action::CopyPath,
-    Action::GotoFile,
-    Action::Help,
-    Action::ExpandFold,
-    Action::TreeNarrower,
-    Action::TreeWider,
-    Action::SplitLeft,
-    Action::SplitRight,
-    Action::ToggleLog,
-    Action::AddNote,
-    Action::ExportNotes,
-    Action::BrowseCommits,
-    Action::ScopeBack,
-];
 
 fn default_config_path() -> Option<PathBuf> {
     if let Some(config_home) = env::var_os("XDG_CONFIG_HOME") {
@@ -386,42 +583,11 @@ fn strip_comment(line: &str) -> &str {
 }
 
 fn parse_action(name: &str) -> Result<Action> {
-    match name {
-        "quit" => Ok(Action::Quit),
-        "previous_file" => Ok(Action::PreviousFile),
-        "next_file" => Ok(Action::NextFile),
-        "scroll_up" => Ok(Action::ScrollUp),
-        "scroll_down" => Ok(Action::ScrollDown),
-        "page_up" => Ok(Action::PageUp),
-        "page_down" => Ok(Action::PageDown),
-        "top" => Ok(Action::Top),
-        "bottom" => Ok(Action::Bottom),
-        "search" => Ok(Action::Search),
-        "next_match" => Ok(Action::NextMatch),
-        "previous_match" => Ok(Action::PreviousMatch),
-        "next_hunk" => Ok(Action::NextHunk),
-        "previous_hunk" => Ok(Action::PreviousHunk),
-        "toggle_reviewed" => Ok(Action::ToggleReviewed),
-        "refresh" => Ok(Action::Refresh),
-        "toggle_view" => Ok(Action::ToggleView),
-        "toggle_tree" => Ok(Action::ToggleTree),
-        "toggle_folds" => Ok(Action::ToggleFolds),
-        "open_editor" => Ok(Action::OpenEditor),
-        "copy_path" => Ok(Action::CopyPath),
-        "goto_file" => Ok(Action::GotoFile),
-        "help" => Ok(Action::Help),
-        "expand_fold" => Ok(Action::ExpandFold),
-        "tree_narrower" => Ok(Action::TreeNarrower),
-        "tree_wider" => Ok(Action::TreeWider),
-        "split_left" => Ok(Action::SplitLeft),
-        "split_right" => Ok(Action::SplitRight),
-        "toggle_log" => Ok(Action::ToggleLog),
-        "add_note" => Ok(Action::AddNote),
-        "export_notes" => Ok(Action::ExportNotes),
-        "browse_commits" => Ok(Action::BrowseCommits),
-        "scope_back" => Ok(Action::ScopeBack),
-        _ => bail!("{name}"),
-    }
+    ACTIONS
+        .iter()
+        .find(|meta| meta.name == name)
+        .map(|meta| meta.action)
+        .ok_or_else(|| anyhow::anyhow!("{name}"))
 }
 
 fn parse_quoted_binding(value: &str) -> Result<KeyBinding> {
@@ -523,6 +689,42 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn meta_index_round_trips() {
+        // Each row's position must equal its action's meta_index, otherwise
+        // Action::meta() returns the wrong row. Also asserts meta() resolves
+        // back to the same action and carries non-empty help text.
+        for (index, meta) in ACTIONS.iter().enumerate() {
+            assert_eq!(
+                meta.action.meta_index(),
+                index,
+                "ACTIONS[{index}] has action {:?} whose meta_index is {}",
+                meta.action,
+                meta.action.meta_index()
+            );
+            let resolved = meta.action.meta();
+            assert_eq!(resolved.action, meta.action);
+            assert!(
+                !resolved.help.is_empty(),
+                "{:?} has empty help",
+                meta.action
+            );
+        }
+    }
+
+    #[test]
+    fn every_default_key_parses() {
+        // Guards against a table row carrying a key string the parser rejects;
+        // KeyBindings::default() would otherwise panic at startup.
+        let _ = KeyBindings::default();
+        for meta in ACTIONS {
+            for key in meta.default_keys {
+                parse_key_binding(key)
+                    .unwrap_or_else(|err| panic!("default key {key:?} should parse: {err}"));
+            }
+        }
     }
 
     #[test]
