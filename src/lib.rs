@@ -9,6 +9,7 @@
 mod app;
 mod cli;
 mod config;
+mod diagnostics;
 mod diff;
 mod fold;
 mod git;
@@ -26,6 +27,7 @@ mod tree;
 use anyhow::{Context, Result};
 
 pub use crate::cli::handle_generate_command;
+pub use crate::diagnostics::{init_logging, install_panic_hook};
 
 use crate::{
     app::ViewPrefs,

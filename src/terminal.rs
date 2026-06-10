@@ -1137,7 +1137,9 @@ pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<
     // Restore the terminal if a panic unwinds the event loop, so the user is
     // not dropped back to a shell with raw mode + the alternate screen still
     // active and the cursor hidden. The previous hook still runs afterwards,
-    // so the panic message is preserved.
+    // so the panic message is preserved — and `main` installed the
+    // crash-report hook as that previous hook, so the crash file is written
+    // (and its path printed to the now-restored stderr) after teardown.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
