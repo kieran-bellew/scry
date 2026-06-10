@@ -12,10 +12,29 @@ use crate::model::{StrategyArg, StrategyId, ThemeMode};
 
 const DEFAULT_HEAD_REF: &str = "HEAD";
 
+/// Git revision embedded at build time by `build.rs` (`git describe
+/// --always --dirty`). Empty when built outside a git checkout.
+const GIT_DESCRIBE: &str = env!("SCRY_GIT_DESCRIBE");
+
+/// Version string shown by `scry --version`.
+///
+/// `<crate_version> (<git_describe>)` when a git revision is available,
+/// otherwise just `<crate_version>`.
+const VERSION: &str = if GIT_DESCRIBE.is_empty() {
+    env!("CARGO_PKG_VERSION")
+} else {
+    concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("SCRY_GIT_DESCRIBE"),
+        ")"
+    )
+};
+
 #[derive(Parser, Debug)]
 #[command(
     name = "scry",
-    version,
+    version = VERSION,
     about = "Shows side-by-side file content for a git diff in an interactive terminal UI.",
     after_help = r#"Examples:
   scry

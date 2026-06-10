@@ -1,9 +1,12 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 fn main() {
+    emit_git_describe();
+
     let syntax_directory = Path::new("assets/syntaxes");
     println!("cargo:rerun-if-changed={}", syntax_directory.display());
 
@@ -18,6 +21,37 @@ fn main() {
     let output_path = out_dir.join("bundled_syntaxes.rs");
     write_bundled_syntaxes(&output_path, &syntax_files)
         .unwrap_or_else(|error| panic!("failed to write {}: {error}", output_path.display()));
+}
+
+/// Emits the `SCRY_GIT_DESCRIBE` compile-time env var, set to the output of
+/// `git describe --always --dirty`. Downstream code (e.g. clap `--version`)
+/// reads it via `env!("SCRY_GIT_DESCRIBE")`.
+///
+/// Falls back to an empty string when git is absent, the build happens outside
+/// a git checkout (e.g. a vendored crate or release tarball), or the command
+/// otherwise fails — callers treat empty as "unknown" and omit it.
+fn emit_git_describe() {
+    // Rebuild when HEAD moves so the embedded hash stays current.
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/refs");
+    // Allow overriding/forcing a value (useful in CI/packaging environments).
+    println!("cargo:rerun-if-env-changed=SCRY_GIT_DESCRIBE");
+
+    if let Ok(forced) = env::var("SCRY_GIT_DESCRIBE") {
+        println!("cargo:rustc-env=SCRY_GIT_DESCRIBE={forced}");
+        return;
+    }
+
+    let describe = Command::new("git")
+        .args(["describe", "--always", "--dirty"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
+
+    println!("cargo:rustc-env=SCRY_GIT_DESCRIBE={describe}");
 }
 
 fn collect_syntax_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
