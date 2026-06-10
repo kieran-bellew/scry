@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use rangemap::RangeMap;
 
+use crate::coords::{DisplayRow, RawLine};
 use crate::model::{DiffFileView, UnifiedRowKind, ViewMode};
 use crate::render::get_visible_line_count;
 
@@ -100,24 +101,24 @@ impl FoldIndex {
     }
 
     /// Display row showing `raw_line`, or the fold marker hiding it.
-    pub(crate) fn display_row_for_line(&self, raw_line: usize) -> usize {
-        if let Some((display_index, _)) = self.raw_to_display.get(&raw_line) {
-            return *display_index;
+    pub(crate) fn display_row_for_line(&self, raw_line: RawLine) -> DisplayRow {
+        if let Some((display_index, _)) = self.raw_to_display.get(&raw_line.get()) {
+            return DisplayRow::new(*display_index);
         }
         // Past the last covered raw line: clamp to the final display row,
         // matching the linear scan's fall-through.
-        self.display_len.saturating_sub(1)
+        DisplayRow::new(self.display_len.saturating_sub(1))
     }
 
     /// First raw line at or after the given display row (for re-anchoring
     /// after a fold toggle).
-    pub(crate) fn raw_line_at(&self, display_row: usize) -> usize {
-        if let Some((first_raw, _)) = self.display_to_raw.get(&display_row) {
-            return *first_raw;
+    pub(crate) fn raw_line_at(&self, display_row: DisplayRow) -> RawLine {
+        if let Some((first_raw, _)) = self.display_to_raw.get(&display_row.get()) {
+            return RawLine::new(*first_raw);
         }
         // Past the last display row: the scan returns the next raw line, i.e.
         // one past the end of the covered region.
-        self.raw_len
+        RawLine::new(self.raw_len)
     }
 
     /// The collapsed block a `visible` raw range straddles, if any.
@@ -215,7 +216,7 @@ pub(crate) fn build_display_rows(
     rows
 }
 
-pub(crate) fn build_hunk_start_lines(file: &DiffFileView, view_mode: ViewMode) -> Vec<usize> {
+pub(crate) fn build_hunk_start_lines(file: &DiffFileView, view_mode: ViewMode) -> Vec<RawLine> {
     let rows = file.rows_for_mode(view_mode);
     rows.iter()
         .enumerate()
@@ -223,7 +224,7 @@ pub(crate) fn build_hunk_start_lines(file: &DiffFileView, view_mode: ViewMode) -
             row.kind != UnifiedRowKind::Context
                 && (*index == 0 || rows[index - 1].kind == UnifiedRowKind::Context)
         })
-        .map(|(index, _)| index)
+        .map(|(index, _)| RawLine::new(index))
         .collect()
 }
 
@@ -232,13 +233,13 @@ pub(crate) fn build_hunk_start_lines(file: &DiffFileView, view_mode: ViewMode) -
 /// Backed by [`FoldIndex`] so the mapping is a single source of truth shared
 /// with hit-testing. Callers that query repeatedly against the same slice
 /// should build a [`FoldIndex`] once and reuse it for the O(log n) win.
-pub(crate) fn display_row_for_line(rows: &[BodyRow], raw_line: usize) -> usize {
+pub(crate) fn display_row_for_line(rows: &[BodyRow], raw_line: RawLine) -> DisplayRow {
     FoldIndex::new(rows).display_row_for_line(raw_line)
 }
 
 /// First raw line at or after the given display row (for re-anchoring after
 /// a fold toggle).
-pub(crate) fn raw_line_at(rows: &[BodyRow], display_row: usize) -> usize {
+pub(crate) fn raw_line_at(rows: &[BodyRow], display_row: DisplayRow) -> RawLine {
     FoldIndex::new(rows).raw_line_at(display_row)
 }
 
@@ -250,6 +251,7 @@ mod tests {
         BodyRow, FoldIndex, build_display_rows, display_row_for_line, fold_block_bounds,
         raw_line_at, straddles,
     };
+    use crate::coords::{DisplayRow, RawLine};
     use crate::model::{DiffFileDescriptor, DiffFileView, FileContentSource, ViewMode};
 
     fn file_with_change_at(changed_line: usize, total: usize) -> DiffFileView {
@@ -357,12 +359,18 @@ mod tests {
         let rows = build_display_rows(&file, ViewMode::SideBySide, true, &HashSet::new());
 
         // Hidden line 3 maps to the leading fold (row 0).
-        assert_eq!(display_row_for_line(&rows, 3), 0);
+        assert_eq!(
+            display_row_for_line(&rows, RawLine::new(3)),
+            DisplayRow::new(0)
+        );
         // Visible line 10 maps to its display row: fold + (10 - 7) + 1.
-        assert_eq!(display_row_for_line(&rows, 10), 4);
-        assert_eq!(raw_line_at(&rows, 4), 10);
+        assert_eq!(
+            display_row_for_line(&rows, RawLine::new(10)),
+            DisplayRow::new(4)
+        );
+        assert_eq!(raw_line_at(&rows, DisplayRow::new(4)), RawLine::new(10));
         // Fold row re-anchors to its first hidden line.
-        assert_eq!(raw_line_at(&rows, 0), 0);
+        assert_eq!(raw_line_at(&rows, DisplayRow::new(0)), RawLine::new(0));
     }
 
     #[test]
@@ -379,6 +387,7 @@ mod tests {
         let index = FoldIndex::new(&rows);
 
         for raw in 0..60 {
+            let raw = RawLine::new(raw);
             assert_eq!(
                 index.display_row_for_line(raw),
                 display_row_for_line(&rows, raw),
@@ -386,6 +395,7 @@ mod tests {
             );
         }
         for display in 0..rows.len() {
+            let display = DisplayRow::new(display);
             assert_eq!(
                 index.raw_line_at(display),
                 raw_line_at(&rows, display),
@@ -394,10 +404,13 @@ mod tests {
         }
         // Past-the-end queries clamp the same way the scans do.
         assert_eq!(
-            index.display_row_for_line(999),
-            display_row_for_line(&rows, 999),
+            index.display_row_for_line(RawLine::new(999)),
+            display_row_for_line(&rows, RawLine::new(999)),
         );
-        assert_eq!(index.raw_line_at(999), raw_line_at(&rows, 999));
+        assert_eq!(
+            index.raw_line_at(DisplayRow::new(999)),
+            raw_line_at(&rows, DisplayRow::new(999))
+        );
     }
 
     #[test]

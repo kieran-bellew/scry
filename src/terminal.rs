@@ -32,6 +32,7 @@ use ratatui::{
 use crate::{
     app::{AppState, CommitListItem, Effect, ViewPrefs, handle_keypress, handle_mouse},
     config::{Action, KeyBindings},
+    coords::DisplayRow,
     git::{get_commits_in_range, get_recent_commits, resolve_commit_comparison},
     highlight::HighlightCache,
     model::{DiffFileView, LineNumber, ResolvedComparison},
@@ -820,7 +821,7 @@ where
             .get(self.app.file_index)
             .map(|file| file.descriptor.display_path.as_str());
         self.session_store
-            .save(current_file, self.app.scroll_offset);
+            .save(current_file, self.app.scroll_offset.get());
     }
 
     /// Carry worker-built `new_files` into the current scope, preserving the
@@ -1105,7 +1106,7 @@ fn restore_session_position(
         .position(|file| file.descriptor.display_path == saved_path)
     {
         app.file_index = index;
-        app.scroll_offset = state.scroll_offset;
+        app.scroll_offset = DisplayRow::new(state.scroll_offset);
     }
 }
 
