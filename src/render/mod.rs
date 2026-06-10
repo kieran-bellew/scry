@@ -1562,6 +1562,10 @@ fn render_body_rows(
     );
     let tree_thumb_style = Style::default().fg(ui_theme().accent);
 
+    // In go-to-file mode the tree highlights the goto-selected match (so arrow
+    // navigation is visible); otherwise it highlights the open file.
+    let tree_selected_file_index = app.goto_selected_file_index(files).unwrap_or(file_index);
+
     let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(layout.body_line_count);
     for row in 0..layout.body_line_count {
         let display_index = clamped_scroll_offset + row;
@@ -1573,7 +1577,7 @@ fn render_body_rows(
                 tree_rows,
                 row_index: tree_scroll + row,
                 files,
-                selected_file_index: file_index,
+                selected_file_index: tree_selected_file_index,
                 reviewed_flags,
                 changed_since_review,
                 collapsed_dirs,
