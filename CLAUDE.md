@@ -86,9 +86,20 @@ Update `docs/architecture.md` and the README when behavior or structure changes.
 - **Dependabot github-actions PRs that touch only `release.yml`: close them, don't merge.** Bump
   cargo-dist instead (it pins specific action versions; merging a raw bump desyncs from what
   cargo-dist expects and is reverted on regen). PRs against `ci.yml` (hand-authored) are fine to merge.
-- Cut a release by tagging `vX.Y.Z` and pushing the tag — that fires `release.yml` (builds 4 targets,
-  shell installer, GitHub release, Homebrew formula). cargo-dist runs `brew style --fix` on the
-  generated formula during publish, so a "N offenses corrected" line in the publish log is expected.
+- **Versioning is automated by release-plz — never hand-edit `version` in `Cargo.toml` or write
+  CHANGELOG entries by hand.** Every push to `main` runs `.github/workflows/release-plz.yml`, which
+  opens/updates a "chore: release vX.Y.Z" PR bumping the version + CHANGELOG from the conventional
+  commits since the last tag (`feat:`→minor, `fix:`→patch, `!`/`BREAKING:`→major). Just write good
+  conventional commits; the Release PR is the review gate.
+- **To cut a release, merge the open release-plz PR.** That pushes the `vX.Y.Z` tag (via the
+  `RELEASE_PLZ_TOKEN` PAT — Contents + Pull-requests write; the default `GITHUB_TOKEN` can't, and a
+  token without PR-write 403s on PR creation), which fires `release.yml` → builds 4 targets, shell
+  installer, GitHub release, Homebrew formula. Don't tag by hand. `release-plz.toml` sets
+  `git_release_enable=false` / `publish=false` so release-plz only tags — cargo-dist owns the release
+  + binaries, no crates.io publish. cargo-dist runs `brew style --fix` on the formula during publish,
+  so a "N offenses corrected" line in the publish log is expected.
+- Preview a bump locally with `release-plz update` (edits files; `git checkout --` to revert). It
+  needs a clean tree.
 - Homebrew formula publishes to `kieran-bellew/homebrew-tap` (must have an initial commit on `main`)
   via the `HOMEBREW_TAP_TOKEN` repo secret (fine-grained PAT, Contents:write on the tap).
 - `cargo-dist`'s default Linux runner has been retired before (`ubuntu-20.04`); if release jobs hang
