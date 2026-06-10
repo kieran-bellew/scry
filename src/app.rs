@@ -1840,7 +1840,11 @@ pub(crate) fn handle_mouse(
 
     match mouse.kind {
         MouseEventKind::ScrollUp => {
-            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            if layout.tree_width > 0 && column < layout.tree_width {
+                // The tree has no independent scroll offset — it follows the
+                // selected file — so a wheel over it moves the file selection.
+                move_file(-1, files, app);
+            } else if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                 if let Some(pane) = hovered_pane {
                     move_horizontal(
                         pane,
@@ -1856,7 +1860,9 @@ pub(crate) fn handle_mouse(
             }
         }
         MouseEventKind::ScrollDown => {
-            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            if layout.tree_width > 0 && column < layout.tree_width {
+                move_file(1, files, app);
+            } else if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                 if let Some(pane) = hovered_pane {
                     move_horizontal(
                         pane,
@@ -2679,6 +2685,53 @@ mod tests {
         );
         assert!(matches!(effect, super::Effect::None));
         assert!(app.commit_overlay_view().is_some());
+    }
+
+    #[test]
+    fn mouse_wheel_over_tree_moves_file_selection() {
+        use super::MouseEventKind;
+
+        // A tall file so a leaked body wheel would change scroll_offset.
+        let lines: Vec<String> = (0..40).map(|index| format!("line {index}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut files = vec![
+            create_test_file(&refs, &refs),
+            create_test_file(&refs, &refs),
+            create_test_file(&refs, &refs),
+        ];
+        files[1].descriptor.display_path = "src/two.rs".to_string();
+        files[1].descriptor.head_path = Some("src/two.rs".to_string());
+        files[2].descriptor.display_path = "src/three.rs".to_string();
+        files[2].descriptor.head_path = Some("src/three.rs".to_string());
+        let mut app = AppState::new(3, vec![false, false, false], ViewMode::SideBySide);
+        app.prefs.show_file_tree = true;
+        app.prefs.tree_width = super::TreeWidth::new(30);
+        assert_eq!(app.file_index, 0);
+
+        // Wheel down inside the tree column (col 3 < tree_width) advances the
+        // file selection and does NOT scroll the diff body.
+        super::handle_mouse(
+            mouse(MouseEventKind::ScrollDown, 5, 3),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.file_index, 1,
+            "wheel over tree should move file selection"
+        );
+        assert_eq!(app.scroll_offset, 0, "tree wheel must not scroll the body");
+
+        // Wheel up moves the selection back.
+        super::handle_mouse(
+            mouse(MouseEventKind::ScrollUp, 5, 3),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(app.file_index, 0);
     }
 
     #[test]
