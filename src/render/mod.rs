@@ -242,7 +242,7 @@ fn fit_spans_to_width(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'stat
 /// and its start is proportional to the scroll position, with the last scroll
 /// position pinned to the track bottom so reaching the end always parks the
 /// thumb against the floor.
-fn scrollbar_thumb_range(
+pub(crate) fn scrollbar_thumb_range(
     track_len: usize,
     total_rows: usize,
     visible_rows: usize,

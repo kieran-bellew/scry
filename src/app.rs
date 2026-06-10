@@ -1157,26 +1157,20 @@ fn max_scroll_for_current_file(files: &[DiffFileView], app: &AppState, rows: u16
 /// Body-relative `[start, start+len)` row range of the vertical scrollbar
 /// thumb, or `None` when the content fits (no scrollbar drawn).
 ///
-/// Mirrors `render::scrollbar_thumb_range` for the body case, where the track
-/// length equals the visible row count (`body_line_count`). The render function
-/// is module-private, so the hit-test reproduces its formula here; see the
-/// task report's blocker note — promoting `scrollbar_thumb_range` to
-/// `pub(crate)` would let this call it directly instead.
+/// Body-case wrapper over `render::scrollbar_thumb_range`, where the track
+/// length equals the visible row count (`body_line_count`). Delegates to the
+/// render geometry so the hit-test always matches what is drawn.
 fn body_scrollbar_thumb_range(
     body_line_count: usize,
     total_rows: usize,
     scroll_offset: usize,
 ) -> Option<(usize, usize)> {
-    let track_len = body_line_count;
-    let visible_rows = body_line_count;
-    if track_len == 0 || total_rows <= visible_rows || visible_rows == 0 {
-        return None;
-    }
-    let max_scroll = total_rows - visible_rows;
-    let thumb_len = ((visible_rows * track_len) / total_rows).clamp(1, track_len);
-    let scroll_span = track_len - thumb_len;
-    let thumb_start = (scroll_offset * scroll_span + max_scroll / 2) / max_scroll;
-    Some((thumb_start.min(scroll_span), thumb_len))
+    crate::render::scrollbar_thumb_range(
+        body_line_count,
+        total_rows,
+        body_line_count,
+        scroll_offset,
+    )
 }
 
 /// True when a left mousedown at body-relative `body_row` and terminal
