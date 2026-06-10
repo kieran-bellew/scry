@@ -1782,4 +1782,119 @@ mod tests {
             ]
         );
     }
+
+    /// Real-git integration: build views from an actual modification commit,
+    /// exercising the `git cat-file --batch` blob reads and the hunk-highlight
+    /// batching against a live repo (not canned strings).
+    mod integration {
+        use std::path::Path;
+        use std::process::Command;
+
+        use tempfile::TempDir;
+
+        use crate::diff::{build_file_views, get_diff_file_descriptors};
+        use crate::git::get_repository_root;
+        use crate::model::{ResolvedComparison, StrategyId};
+
+        fn git_available() -> bool {
+            Command::new("git")
+                .arg("--version")
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        }
+
+        /// Resolve a revspec to a full commit SHA via raw `git rev-parse`.
+        fn rev_parse(repo_root: &Path, revspec: &str) -> String {
+            let out = Command::new("git")
+                .args(["rev-parse", revspec])
+                .current_dir(repo_root)
+                .output()
+                .expect("rev-parse spawns");
+            assert!(out.status.success(), "rev-parse {revspec} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        /// Build a range `ResolvedComparison` directly (the resolver itself is
+        /// private to `git.rs`; here we only need its output shape).
+        fn range_comparison(base_commit: String, head_commit: String) -> ResolvedComparison {
+            ResolvedComparison {
+                strategy_id: StrategyId::Range,
+                base_ref: "HEAD~1".to_string(),
+                head_ref: "HEAD".to_string(),
+                base_commit,
+                head_commit,
+                summary: "HEAD~1..HEAD".to_string(),
+                details: Vec::new(),
+                ahead_count: None,
+                includes_uncommitted: false,
+            }
+        }
+
+        fn git(cwd: &Path, args: &[&str]) {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.email=test@scry.invalid",
+                    "-c",
+                    "user.name=Scry Test",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00 +0000")
+                .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00 +0000")
+                .current_dir(cwd)
+                .output()
+                .expect("git spawns");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn build_file_views_reads_blobs_and_highlights_for_a_modification() {
+            if !git_available() {
+                return;
+            }
+            let repo = TempDir::new().expect("tempdir");
+            let root = repo.path();
+            git(root, &["init", "-q"]);
+
+            std::fs::write(root.join("code.txt"), "alpha\nbeta\ngamma\n").unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "initial"]);
+
+            // Change the middle line only.
+            std::fs::write(root.join("code.txt"), "alpha\nBETA\ngamma\n").unwrap();
+            git(root, &["commit", "-aqm", "modify"]);
+
+            let repo_root = get_repository_root(root).expect("repo root");
+            let comparison = range_comparison(
+                rev_parse(&repo_root, "HEAD~1"),
+                rev_parse(&repo_root, "HEAD"),
+            );
+            let descriptors =
+                get_diff_file_descriptors(&repo_root, &comparison).expect("descriptors");
+            assert_eq!(descriptors.len(), 1);
+            assert_eq!(descriptors[0].raw_status, "M");
+
+            let views = build_file_views(&repo_root, &comparison, &descriptors);
+            assert_eq!(views.len(), 1);
+            let view = &views[0];
+            // Base blob and head blob both read back through cat-file.
+            assert_eq!(view.left_lines, vec!["alpha", "beta", "gamma"]);
+            assert_eq!(view.right_lines, vec!["alpha", "BETA", "gamma"]);
+            // The changed middle line (index 1) is marked on both panes.
+            assert!(view.left_deleted_line_indexes.contains(&1));
+            assert!(view.right_added_line_indexes.contains(&1));
+            // Unchanged lines are not marked.
+            assert!(!view.right_added_line_indexes.contains(&0));
+        }
+    }
 }

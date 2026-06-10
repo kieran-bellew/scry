@@ -459,4 +459,323 @@ mod tests {
     fn truncate_subject_keeps_short_values_unchanged() {
         assert_eq!(truncate_subject("short", 48), "short");
     }
+
+    /// Real-git integration tests: each builds a throwaway repo in a tempdir,
+    /// runs actual `git` commands, then exercises the real `git.rs` / `diff.rs`
+    /// functions against it. Gated behind a `git`-available probe so they skip
+    /// cleanly in environments without git on PATH.
+    mod integration {
+        use std::path::Path;
+        use std::process::Command;
+
+        use tempfile::TempDir;
+
+        use super::super::{
+            get_repository_root, resolve_commit_comparison, resolve_only_uncommitted_comparison,
+            resolve_range_comparison, resolve_upstream_ahead_comparison,
+        };
+        use crate::diff::{build_file_views, get_diff_file_descriptors};
+        use crate::git::get_commits_in_range;
+        use crate::model::StrategyId;
+
+        /// True when a `git` binary is on PATH; integration tests no-op otherwise.
+        fn git_available() -> bool {
+            Command::new("git")
+                .arg("--version")
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        }
+
+        /// Run `git <args>` in `cwd`, asserting success. Author/committer
+        /// identity is forced via `-c` so commits never depend on the global
+        /// git config of whoever runs the suite (determinism requirement).
+        fn git(cwd: &Path, args: &[&str]) {
+            let status = Command::new("git")
+                .args([
+                    "-c",
+                    "user.email=test@scry.invalid",
+                    "-c",
+                    "user.name=Scry Test",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "protocol.file.allow=always",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00 +0000")
+                .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00 +0000")
+                .current_dir(cwd)
+                .output()
+                .expect("git command should spawn");
+            assert!(
+                status.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+
+        /// Write a file under the repo root, creating parent dirs as needed.
+        fn write_file(root: &Path, rel: &str, contents: &str) {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(path, contents).expect("write file");
+        }
+
+        /// Create an initialized, empty git repo in a fresh tempdir.
+        fn init_repo() -> TempDir {
+            let dir = TempDir::new().expect("tempdir");
+            git(dir.path(), &["init", "-q"]);
+            dir
+        }
+
+        // ---- Scenario 1: upstream-ahead resolution -------------------------
+
+        #[test]
+        fn upstream_ahead_resolves_diverged_branch() {
+            if !git_available() {
+                return;
+            }
+            // Simulate an "origin" by cloning a seed repo, then advancing the
+            // clone's branch and the origin so the local branch is both ahead
+            // (1 local commit) and behind (1 upstream commit) — diverged.
+            let origin = init_repo();
+            write_file(origin.path(), "file.txt", "base\n");
+            git(origin.path(), &["add", "."]);
+            git(origin.path(), &["commit", "-qm", "initial"]);
+
+            let work = TempDir::new().expect("tempdir");
+            let work_path = work.path().join("clone");
+            git(
+                work.path(),
+                &[
+                    "clone",
+                    "-q",
+                    origin.path().to_str().unwrap(),
+                    work_path.to_str().unwrap(),
+                ],
+            );
+
+            // Local commit (ahead by 1).
+            write_file(&work_path, "local.txt", "local change\n");
+            git(&work_path, &["add", "."]);
+            git(&work_path, &["commit", "-qm", "local work"]);
+
+            // Advance origin's main (so the clone is behind by 1) and refresh
+            // remote-tracking refs without merging.
+            write_file(origin.path(), "upstream.txt", "upstream change\n");
+            git(origin.path(), &["add", "."]);
+            git(origin.path(), &["commit", "-qm", "upstream work"]);
+            git(&work_path, &["fetch", "-q", "origin"]);
+
+            let repo_root = get_repository_root(&work_path).expect("repo root");
+            let comparison =
+                resolve_upstream_ahead_comparison(&repo_root, "HEAD").expect("upstream resolution");
+
+            assert_eq!(comparison.strategy_id, StrategyId::UpstreamAhead);
+            assert_eq!(comparison.base_ref, "origin/main");
+            // 1 local commit not on upstream, 1 upstream commit not local.
+            assert_eq!(comparison.ahead_count, Some(1));
+            assert!(
+                comparison.details.iter().any(|line| line == "behind: 1"),
+                "details should record behind count: {:?}",
+                comparison.details
+            );
+            // The comparison base must be the upstream commit, not HEAD.
+            assert_ne!(comparison.base_commit, comparison.head_commit);
+        }
+
+        // ---- Scenario 2: renames -------------------------------------------
+
+        #[test]
+        fn rename_shows_as_rename_descriptor() {
+            if !git_available() {
+                return;
+            }
+            let repo = init_repo();
+            let root = repo.path();
+            // A file with enough content that git's rename detection fires.
+            let body: String = (0..30).map(|n| format!("line {n}\n")).collect();
+            write_file(root, "old_name.txt", &body);
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "add old_name"]);
+
+            git(root, &["mv", "old_name.txt", "new_name.txt"]);
+            git(root, &["commit", "-aqm", "rename file"]);
+
+            let repo_root = get_repository_root(root).expect("repo root");
+            let comparison = resolve_range_comparison(&repo_root, "HEAD~1", "HEAD").expect("range");
+            let descriptors =
+                get_diff_file_descriptors(&repo_root, &comparison).expect("descriptors");
+
+            assert_eq!(descriptors.len(), 1, "rename collapses to one descriptor");
+            let descriptor = &descriptors[0];
+            assert!(
+                descriptor.raw_status.starts_with('R'),
+                "status should be a rename: {}",
+                descriptor.raw_status
+            );
+            assert_eq!(descriptor.base_path.as_deref(), Some("old_name.txt"));
+            assert_eq!(descriptor.head_path.as_deref(), Some("new_name.txt"));
+            assert_eq!(descriptor.display_path, "old_name.txt -> new_name.txt");
+            // identity_path keys by the new location.
+            assert_eq!(descriptor.identity_path(), "new_name.txt");
+        }
+
+        // ---- Scenario 3: untracked files -----------------------------------
+
+        #[test]
+        fn untracked_files_appear_in_uncommitted_mode() {
+            if !git_available() {
+                return;
+            }
+            let repo = init_repo();
+            let root = repo.path();
+            write_file(root, "tracked.txt", "tracked\n");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "initial"]);
+
+            // One untracked file, one ignored file (must NOT appear).
+            write_file(root, "untracked.txt", "brand new\n");
+            write_file(root, ".gitignore", "ignored.txt\n");
+            write_file(root, "ignored.txt", "should be hidden\n");
+
+            let repo_root = get_repository_root(root).expect("repo root");
+            let comparison = resolve_only_uncommitted_comparison(&repo_root).expect("uncommitted");
+            assert!(comparison.includes_uncommitted);
+
+            let descriptors =
+                get_diff_file_descriptors(&repo_root, &comparison).expect("descriptors");
+            let paths: Vec<&str> = descriptors
+                .iter()
+                .map(|descriptor| descriptor.display_path.as_str())
+                .collect();
+
+            // .gitignore is itself untracked here, so it surfaces too; the key
+            // assertions are that the untracked file shows and the ignored one
+            // does not.
+            assert!(
+                paths.contains(&"untracked.txt"),
+                "untracked file should surface: {paths:?}"
+            );
+            assert!(
+                !paths.contains(&"ignored.txt"),
+                "ignored file must be excluded: {paths:?}"
+            );
+            let untracked = descriptors
+                .iter()
+                .find(|descriptor| descriptor.display_path == "untracked.txt")
+                .unwrap();
+            assert_eq!(untracked.raw_status, "??");
+            assert_eq!(untracked.base_path, None);
+            assert_eq!(untracked.head_path.as_deref(), Some("untracked.txt"));
+        }
+
+        // ---- Scenario 4: root commit (no parent) ---------------------------
+
+        #[test]
+        fn root_commit_diffs_against_empty_tree() {
+            if !git_available() {
+                return;
+            }
+            let repo = init_repo();
+            let root = repo.path();
+            write_file(root, "first.txt", "alpha\nbeta\n");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "root commit"]);
+
+            let repo_root = get_repository_root(root).expect("repo root");
+            // Find the single root commit and resolve a commit-scoped comparison.
+            let head_commit = String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_root)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            let commits =
+                get_commits_in_range(&repo_root, super::super::EMPTY_TREE_HASH, &head_commit)
+                    .expect("commits");
+            assert_eq!(commits.len(), 1, "single root commit");
+
+            let comparison =
+                resolve_commit_comparison(&repo_root, &commits[0]).expect("commit comparison");
+            // Root commit has no parent → base falls back to the empty tree.
+            assert_eq!(comparison.base_commit, super::super::EMPTY_TREE_HASH);
+
+            // Building the views must not panic and the whole file shows added.
+            let descriptors =
+                get_diff_file_descriptors(&repo_root, &comparison).expect("descriptors");
+            assert_eq!(descriptors.len(), 1);
+            assert_eq!(descriptors[0].raw_status, "A");
+
+            let views = build_file_views(&repo_root, &comparison, &descriptors);
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].right_lines, vec!["alpha", "beta"]);
+        }
+
+        // ---- Scenario 5: C-quoted paths (special chars / unicode) ----------
+
+        #[test]
+        fn c_quoted_paths_round_trip_through_views() {
+            if !git_available() {
+                return;
+            }
+            let repo = init_repo();
+            let root = repo.path();
+            // A filename with a space and a non-ASCII char — git renders these
+            // C-quoted (e.g. "sp \303\251ace.txt") in diff headers.
+            let weird_name = "sp éace.txt";
+            write_file(root, "anchor.txt", "anchor\n");
+            git(root, &["add", "anchor.txt"]);
+            git(root, &["commit", "-qm", "initial"]);
+
+            write_file(root, weird_name, "weird contents\nsecond line\n");
+            git(root, &["add", "--", weird_name]);
+            git(root, &["commit", "-qm", "add weird name"]);
+
+            let repo_root = get_repository_root(root).expect("repo root");
+            let comparison = resolve_range_comparison(&repo_root, "HEAD~1", "HEAD").expect("range");
+            let descriptors =
+                get_diff_file_descriptors(&repo_root, &comparison).expect("descriptors");
+
+            // -z output is NOT C-quoted, so the descriptor path is literal.
+            let weird = descriptors
+                .iter()
+                .find(|descriptor| descriptor.display_path == weird_name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "weird-named file should appear with literal path; got {:?}",
+                        descriptors
+                            .iter()
+                            .map(|d| &d.display_path)
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(weird.raw_status, "A");
+
+            // The batched `git diff --unified=0` header DOES C-quote the path;
+            // build_file_views must still attribute the hunk to it. The added
+            // lines must be marked, proving the C-quoted header parsed back to
+            // the same key.
+            let views = build_file_views(&repo_root, &comparison, &descriptors);
+            let view = views
+                .iter()
+                .find(|view| view.descriptor.display_path == weird_name)
+                .expect("view for weird-named file");
+            assert_eq!(view.right_lines, vec!["weird contents", "second line"]);
+            assert!(
+                !view.right_added_line_indexes.is_empty(),
+                "added lines should be highlighted for the C-quoted path"
+            );
+        }
+    }
 }
