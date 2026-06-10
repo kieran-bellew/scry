@@ -39,6 +39,7 @@ use regex::Regex;
 use crate::{
     app::{AppState, CommitListItem, SearchMatcher},
     config::{Action, KeyBindings},
+    coords::{DisplayRow, RawLine},
     fold::{BodyRow, build_hunk_start_lines, raw_line_at},
     highlight::{HighlightCache, Side, StyledRanges},
     model::{
@@ -105,7 +106,7 @@ pub(crate) static THEME: LazyLock<Theme> = LazyLock::new(|| {
 #[derive(Clone, Debug)]
 pub(crate) struct RenderFrameOutput {
     pub(crate) lines: Vec<Line<'static>>,
-    pub(crate) max_scroll: usize,
+    pub(crate) max_scroll: DisplayRow,
     pub(crate) clamped_pane_offsets: PaneOffsets,
 }
 
@@ -1516,7 +1517,7 @@ struct FrameLayoutCtx<'a> {
     display_rows: &'a [BodyRow],
     tree_rows: &'a [TreeRow],
     tree_scroll: usize,
-    clamped_scroll_offset: usize,
+    clamped_scroll_offset: DisplayRow,
     clamped_pane_offsets: PaneOffsets,
     max_pane_offsets: PaneOffsets,
     current_file: &'a DiffFileView,
@@ -1564,6 +1565,7 @@ fn render_body_rows(
     let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(layout.body_line_count);
     for row in 0..layout.body_line_count {
         let display_index = clamped_scroll_offset + row;
+        let display_index = display_index.get();
 
         let mut row_spans: Vec<Span<'static>> = Vec::new();
         if layout.tree_width > 0 {
@@ -1615,10 +1617,12 @@ fn render_body_rows(
                 continue;
             }
         };
+        // `line_number` is a raw-line index local to this dense loop; wrap it to
+        // compare against the raw-line hunk-focus set and current-match marker.
         let focused = focused_hunk_lines
-            .map(|lines| lines.contains(&line_number))
+            .map(|lines| lines.contains(&RawLine::new(line_number)))
             .unwrap_or(false);
-        let is_current_match = current_match_line == Some(line_number);
+        let is_current_match = current_match_line == Some(RawLine::new(line_number));
 
         if view_mode == ViewMode::Unified {
             let unified_row = current_file.unified_rows.get(line_number);
@@ -2069,7 +2073,7 @@ pub(crate) fn render_frame(
         let max = tree_rows.len().saturating_sub(layout.body_line_count);
         app.tree_scroll().min(max)
     };
-    let max_scroll = display_rows.len().saturating_sub(layout.body_line_count);
+    let max_scroll = DisplayRow::new(display_rows.len().saturating_sub(layout.body_line_count));
     let clamped_scroll_offset = scroll_offset.min(max_scroll);
     let max_pane_offsets = get_max_pane_offsets_for_mode(view_mode, current_file, &layout);
     let clamped_pane_offsets = PaneOffsets {
@@ -2094,21 +2098,21 @@ pub(crate) fn render_frame(
         layout.body_line_count,
         display_rows.len(),
         layout.body_line_count,
-        clamped_scroll_offset,
+        clamped_scroll_offset.get(),
     );
     overlay_scrollbar(&mut body_lines, layout.columns, body_thumb);
 
     let first_visible_line = if display_rows.is_empty() {
         0
     } else {
-        clamped_scroll_offset + 1
+        clamped_scroll_offset.get() + 1
     };
     let last_visible_line = if display_rows.is_empty() {
         0
     } else {
         display_rows
             .len()
-            .min(clamped_scroll_offset + layout.body_line_count)
+            .min(clamped_scroll_offset.get() + layout.body_line_count)
     };
 
     let mut lines = render_header(app, files, ctx, &frame_ctx);

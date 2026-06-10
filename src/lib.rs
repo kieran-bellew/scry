@@ -9,6 +9,7 @@
 mod app;
 mod cli;
 mod config;
+mod coords;
 mod diagnostics;
 mod diff;
 mod fold;

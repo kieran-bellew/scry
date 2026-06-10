@@ -17,6 +17,7 @@ use regex::{Regex, RegexBuilder};
 
 use crate::{
     config::{Action, KeyBindings},
+    coords::{DisplayRow, RawLine},
     fold::{build_display_rows, build_hunk_start_lines, display_row_for_line, raw_line_at},
     git::CommitEntry,
     model::{DiffFileView, LineNumber, PaneOffsets, PaneSide, UnifiedRowKind, ViewMode},
@@ -167,13 +168,13 @@ impl SearchMatcher {
 /// a valid index — the empty/invalid combinations are unrepresentable.
 #[derive(Clone, Debug)]
 pub(crate) struct SearchMatches {
-    line_indexes: Vec<usize>,
+    line_indexes: Vec<RawLine>,
     current: usize,
 }
 
 impl SearchMatches {
     /// `None` when there are no matches; otherwise `current` is clamped in range.
-    fn new(line_indexes: Vec<usize>, current: usize) -> Option<Self> {
+    fn new(line_indexes: Vec<RawLine>, current: usize) -> Option<Self> {
         if line_indexes.is_empty() {
             return None;
         }
@@ -188,7 +189,7 @@ impl SearchMatches {
         self.line_indexes.len()
     }
 
-    fn current_line(&self) -> usize {
+    fn current_line(&self) -> RawLine {
         self.line_indexes[self.current]
     }
 
@@ -291,13 +292,13 @@ pub(crate) enum Modal {
 #[derive(Clone, Debug)]
 pub(crate) struct AppState {
     pub(crate) file_index: usize,
-    pub(crate) scroll_offset: usize,
+    pub(crate) scroll_offset: DisplayRow,
     pane_offsets_by_file: Vec<PaneOffsets>,
-    hunk_anchor_by_file: Vec<Option<usize>>,
+    hunk_anchor_by_file: Vec<Option<RawLine>>,
     review: ReviewState,
     input_mode: InputMode,
     search: SearchState,
-    pub(crate) focused_hunk_lines: Option<HashSet<usize>>,
+    pub(crate) focused_hunk_lines: Option<HashSet<RawLine>>,
     pub(crate) prefs: ViewPrefs,
     drag_target: Option<DragTarget>,
     expanded_folds_by_file: Vec<HashSet<usize>>,
@@ -332,7 +333,7 @@ impl AppState {
 
         Self {
             file_index: 0,
-            scroll_offset: 0,
+            scroll_offset: DisplayRow::new(0),
             pane_offsets_by_file: vec![PaneOffsets::default(); file_count],
             hunk_anchor_by_file: vec![None; file_count],
             review: ReviewState {
@@ -501,7 +502,7 @@ impl AppState {
     pub(crate) fn autoscroll_to_line_with_margin(
         &mut self,
         files: &[DiffFileView],
-        raw_line: usize,
+        raw_line: RawLine,
         rows: u16,
     ) -> bool {
         if files.is_empty() {
@@ -572,7 +573,7 @@ impl AppState {
     /// The line/row index of the current `n`/`N` match in the current file, so
     /// the render layer can give it a distinct (stronger) highlight than the
     /// other matches. Matches the `BodyRow::Line` index used in the body loop.
-    pub(crate) fn current_search_match_line(&self) -> Option<usize> {
+    pub(crate) fn current_search_match_line(&self) -> Option<RawLine> {
         self.search
             .matches
             .as_ref()
@@ -733,7 +734,7 @@ impl AppState {
         let body = get_body_line_count(rows as usize);
         let target = display_rows
             .iter()
-            .skip(self.scroll_offset)
+            .skip(self.scroll_offset.get())
             .take(body)
             .find_map(|row| match row {
                 crate::fold::BodyRow::Fold { first, .. } => Some(*first),
@@ -754,7 +755,7 @@ impl AppState {
             return LineNumber::from_one_based(1);
         }
         let display_rows = self.current_display_rows(files);
-        let raw = raw_line_at(&display_rows, self.scroll_offset);
+        let raw = raw_line_at(&display_rows, self.scroll_offset).get();
         let file = &files[self.file_index];
         let rows = file.rows_for_mode(self.prefs.view_mode);
         rows.get(raw)
@@ -798,7 +799,7 @@ impl AppState {
     /// lines above it. Files with no changes (or empty lists) stay at the top.
     pub(crate) fn scroll_to_first_change(&mut self, files: &[DiffFileView]) {
         if files.is_empty() {
-            self.scroll_offset = 0;
+            self.scroll_offset = DisplayRow::new(0);
             return;
         }
         let hunk_starts = build_hunk_start_lines(&files[self.file_index], self.prefs.view_mode);
@@ -807,7 +808,7 @@ impl AppState {
                 let rows = self.current_display_rows(files);
                 display_row_for_line(&rows, *start).saturating_sub(FILE_SWITCH_CONTEXT_LINES)
             }
-            None => 0,
+            None => DisplayRow::new(0),
         };
     }
 
@@ -1409,11 +1410,13 @@ fn visible_body_rows(app: &AppState, rows: u16) -> usize {
         .max(1)
 }
 
-fn max_scroll_for_current_file(files: &[DiffFileView], app: &AppState, rows: u16) -> usize {
+fn max_scroll_for_current_file(files: &[DiffFileView], app: &AppState, rows: u16) -> DisplayRow {
     let display_rows = app.current_display_rows(files);
-    display_rows
-        .len()
-        .saturating_sub(visible_body_rows(app, rows))
+    DisplayRow::new(
+        display_rows
+            .len()
+            .saturating_sub(visible_body_rows(app, rows)),
+    )
 }
 
 /// Smallest scroll offset that brings display row `target` into the viewport
@@ -1426,12 +1429,12 @@ fn max_scroll_for_current_file(files: &[DiffFileView], app: &AppState, rows: u16
 /// bottom. The result is clamped to `[0, max_scroll]`. Returns the new offset
 /// and whether it differs from `current`.
 fn autoscroll_offset_with_margin(
-    current: usize,
-    target: usize,
+    current: DisplayRow,
+    target: DisplayRow,
     visible: usize,
     margin: usize,
-    max_scroll: usize,
-) -> (usize, bool) {
+    max_scroll: DisplayRow,
+) -> (DisplayRow, bool) {
     // Keep the margin meaningful on short viewports: never reserve so much that
     // the target could not be shown at all.
     let margin = margin.min(visible.saturating_sub(1) / 2);
@@ -1457,13 +1460,13 @@ fn autoscroll_offset_with_margin(
 fn body_scrollbar_thumb_range(
     body_line_count: usize,
     total_rows: usize,
-    scroll_offset: usize,
+    scroll_offset: DisplayRow,
 ) -> Option<(usize, usize)> {
     crate::render::scrollbar_thumb_range(
         body_line_count,
         total_rows,
         body_line_count,
-        scroll_offset,
+        scroll_offset.get(),
     )
 }
 
@@ -1476,7 +1479,7 @@ fn body_scrollbar_thumb_hit(
     columns: usize,
     body_line_count: usize,
     total_rows: usize,
-    scroll_offset: usize,
+    scroll_offset: DisplayRow,
 ) -> bool {
     if columns < 2 || column != columns - 1 {
         return false;
@@ -1508,7 +1511,9 @@ fn move_file(delta: isize, files: &[DiffFileView], app: &mut AppState) -> bool {
 fn move_scroll(delta: isize, files: &[DiffFileView], app: &mut AppState, rows: u16) -> bool {
     let max_scroll = max_scroll_for_current_file(files, app, rows);
     let previous_offset = app.scroll_offset;
-    let next_offset = (app.scroll_offset as isize + delta).clamp(0, max_scroll as isize) as usize;
+    let next_offset = DisplayRow::new(
+        (app.scroll_offset.get() as isize + delta).clamp(0, max_scroll.get() as isize) as usize,
+    );
     app.scroll_offset = next_offset;
     let changed = next_offset != previous_offset;
     if changed {
@@ -1518,8 +1523,8 @@ fn move_scroll(delta: isize, files: &[DiffFileView], app: &mut AppState, rows: u
 }
 
 fn scroll_to_top(app: &mut AppState) {
-    if app.scroll_offset != 0 {
-        app.scroll_offset = 0;
+    if app.scroll_offset != DisplayRow::new(0) {
+        app.scroll_offset = DisplayRow::new(0);
         app.clear_hunk_focus();
     }
 }
@@ -1573,32 +1578,34 @@ fn move_horizontal(
 
 fn build_hunk_line_range(
     file: &DiffFileView,
-    hunk_start: usize,
+    hunk_start: RawLine,
     view_mode: ViewMode,
-) -> HashSet<usize> {
+) -> HashSet<RawLine> {
+    // Internal walk is over bare raw indices; wrap into `RawLine` at insertion
+    // so the returned set is unambiguously raw-line coordinates.
     let mut range = HashSet::new();
 
     if view_mode == ViewMode::Unified {
-        let mut line = hunk_start;
+        let mut line = hunk_start.get();
         while let Some(row) = file.unified_rows.get(line) {
             if row.kind == UnifiedRowKind::Context {
                 break;
             }
-            range.insert(line);
+            range.insert(RawLine::new(line));
             line += 1;
         }
         return range;
     }
 
     let max_lines = file.left_lines.len().max(file.right_lines.len());
-    let mut line = hunk_start;
+    let mut line = hunk_start.get();
     while line < max_lines {
         let is_changed = file.left_deleted_line_indexes.contains(&line)
             || file.right_added_line_indexes.contains(&line);
         if !is_changed {
             break;
         }
-        range.insert(line);
+        range.insert(RawLine::new(line));
         line += 1;
     }
     range
@@ -1758,10 +1765,10 @@ pub(crate) fn reconstruct_file_diff(file: &DiffFileView) -> String {
 /// focused or the focus can't be resolved to a change block.
 pub(crate) fn reconstruct_focused_hunk(
     file: &DiffFileView,
-    focused_raw_lines: &HashSet<usize>,
+    focused_raw_lines: &HashSet<RawLine>,
     view_mode: ViewMode,
 ) -> Option<String> {
-    let anchor_raw = *focused_raw_lines.iter().min()?;
+    let anchor_raw = focused_raw_lines.iter().min()?.get();
 
     // Resolve the focused anchor to (left_content, right_content) line indexes.
     let (left_target, right_target) = match view_mode {
@@ -1791,7 +1798,7 @@ fn build_search_match_line_indexes(
     file: &DiffFileView,
     matcher: &SearchMatcher,
     view_mode: ViewMode,
-) -> Vec<usize> {
+) -> Vec<RawLine> {
     if view_mode == ViewMode::Unified {
         return file
             .unified_rows
@@ -1800,7 +1807,7 @@ fn build_search_match_line_indexes(
             .filter(|(_, row)| {
                 unified_row_text(file, row).is_some_and(|text| matcher.is_match(text))
             })
-            .map(|(index, _)| index)
+            .map(|(index, _)| RawLine::new(index))
             .collect();
     }
 
@@ -1817,7 +1824,7 @@ fn build_search_match_line_indexes(
             .is_some_and(|line| matcher.is_match(line));
 
         if left_matches || right_matches {
-            match_indexes.push(line_index);
+            match_indexes.push(RawLine::new(line_index));
         }
     }
 
@@ -1825,8 +1832,8 @@ fn build_search_match_line_indexes(
 }
 
 fn first_match_index_from_line(
-    matches: &[usize],
-    line_index: usize,
+    matches: &[RawLine],
+    line_index: RawLine,
     forward: bool,
 ) -> Option<usize> {
     if matches.is_empty() {
@@ -2058,7 +2065,9 @@ pub(crate) fn handle_mouse(
                     .saturating_sub(body_top)
                     .min(body_height.saturating_sub(1));
                 let max_scroll = max_scroll_for_current_file(files, app, rows);
-                app.scroll_offset = (relative * max_scroll) / body_height.saturating_sub(1).max(1);
+                app.scroll_offset = DisplayRow::new(
+                    (relative * max_scroll.get()) / body_height.saturating_sub(1).max(1),
+                );
                 app.clear_hunk_focus();
                 return Effect::None;
             }
@@ -2128,7 +2137,7 @@ pub(crate) fn handle_mouse(
     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
         let display_rows = app.current_display_rows(files);
         let clicked = app.scroll_offset + (row - layout.body_start_row);
-        if let Some(crate::fold::BodyRow::Fold { first, .. }) = display_rows.get(clicked) {
+        if let Some(crate::fold::BodyRow::Fold { first, .. }) = display_rows.get(clicked.get()) {
             app.expand_fold(*first);
             return Effect::None;
         }
@@ -2247,6 +2256,7 @@ mod tests {
         AppState, SearchMatcher, autoscroll_offset_with_margin, build_search_match_line_indexes,
         next_match_index, reconstruct_file_diff, reconstruct_focused_hunk,
     };
+    use crate::coords::{DisplayRow, RawLine};
 
     /// Test helper: compile a literal, case-insensitive matcher (the default
     /// search mode) for `query`.
@@ -2341,8 +2351,8 @@ mod tests {
         let right_matches =
             build_search_match_line_indexes(&file, &literal_matcher("right"), ViewMode::SideBySide);
 
-        assert_eq!(left_matches, vec![1]);
-        assert_eq!(right_matches, vec![2]);
+        assert_eq!(left_matches, vec![RawLine::new(1)]);
+        assert_eq!(right_matches, vec![RawLine::new(2)]);
     }
 
     #[test]
@@ -2352,7 +2362,7 @@ mod tests {
         let matcher = SearchMatcher::compile("hello", false, true).unwrap();
         assert_eq!(
             build_search_match_line_indexes(&file, &matcher, ViewMode::SideBySide),
-            vec![0]
+            vec![RawLine::new(0)]
         );
         // Case-sensitive toggle: lowercase query no longer matches.
         let sensitive = SearchMatcher::compile("hello", false, false).unwrap();
@@ -2368,7 +2378,7 @@ mod tests {
         let regex = SearchMatcher::compile(r"fn \w+\(", true, true).unwrap();
         assert_eq!(
             build_search_match_line_indexes(&file, &regex, ViewMode::SideBySide),
-            vec![0]
+            vec![RawLine::new(0)]
         );
         // Literal mode escapes regex metacharacters: "(x)" is a substring search,
         // not a capture group (which would still match, but the point is that
@@ -2377,7 +2387,7 @@ mod tests {
         let paren_file = create_test_file(&[")( weird"], &[")( weird"]);
         assert_eq!(
             build_search_match_line_indexes(&paren_file, &literal, ViewMode::SideBySide),
-            vec![0]
+            vec![RawLine::new(0)]
         );
         // The same pattern in regex mode is an error (unbalanced paren).
         assert!(SearchMatcher::compile(")(", true, true).is_err());
@@ -2416,14 +2426,14 @@ mod tests {
         let files = vec![create_test_file(lines, lines)];
         let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
         // Park the viewport at row 3 (the "match b" line) before applying.
-        app.scroll_offset = 3;
+        app.scroll_offset = DisplayRow::new(3);
         app.input_mode = super::InputMode::Search("match".to_string());
         app.apply_search_input(&files, 40);
 
         // The first jump lands on the match at/after the cursor (index 1, "b"),
         // not match #0.
         assert_eq!(app.search.matches.as_ref().unwrap().current, 1);
-        assert_eq!(app.current_search_match_line(), Some(3));
+        assert_eq!(app.current_search_match_line(), Some(RawLine::new(3)));
     }
 
     #[test]
@@ -2438,7 +2448,7 @@ mod tests {
     fn reviewed_toggle_updates_reviewed_count() {
         let mut app = AppState {
             file_index: 1,
-            scroll_offset: 0,
+            scroll_offset: DisplayRow::new(0),
             pane_offsets_by_file: vec![PaneOffsets::default(), PaneOffsets::default()],
             hunk_anchor_by_file: vec![None, None],
             review: super::ReviewState {
@@ -2515,15 +2525,15 @@ mod tests {
         // Deleted row shows base text, added row shows head text.
         assert_eq!(
             build_search_match_line_indexes(&file, &literal_matcher("old-line"), ViewMode::Unified),
-            vec![1]
+            vec![RawLine::new(1)]
         );
         assert_eq!(
             build_search_match_line_indexes(&file, &literal_matcher("new-line"), ViewMode::Unified),
-            vec![2]
+            vec![RawLine::new(2)]
         );
         assert_eq!(
             build_search_match_line_indexes(&file, &literal_matcher("alpha"), ViewMode::Unified),
-            vec![0]
+            vec![RawLine::new(0)]
         );
     }
 
@@ -2551,7 +2561,7 @@ mod tests {
             &["alpha", "new-line", "tail"],
         ));
         // Unified focus indexes are unified_rows indexes; row 1 is the deletion.
-        let focus: HashSet<usize> = [1usize, 2].into_iter().collect();
+        let focus: HashSet<RawLine> = [RawLine::new(1), RawLine::new(2)].into_iter().collect();
 
         let hunk = reconstruct_focused_hunk(&file, &focus, ViewMode::Unified).unwrap();
         assert!(hunk.starts_with("--- a/src/main.rs\n+++ b/src/main.rs\n"));
@@ -2600,10 +2610,10 @@ mod tests {
 
         // Hunk starts at row 1 (first non-context) and spans rows 1-2.
         let focused = app.focused_hunk_lines.expect("hunk should be focused");
-        assert!(focused.contains(&1));
-        assert!(focused.contains(&2));
-        assert!(!focused.contains(&0));
-        assert!(!focused.contains(&3));
+        assert!(focused.contains(&RawLine::new(1)));
+        assert!(focused.contains(&RawLine::new(2)));
+        assert!(!focused.contains(&RawLine::new(0)));
+        assert!(!focused.contains(&RawLine::new(3)));
     }
 
     #[test]
@@ -2622,13 +2632,13 @@ mod tests {
         assert_eq!(app.file_index, 1);
         // Folding on (default): display rows are [fold(0-6), 7, 8, 9, 10, ...],
         // so the change at raw line 10 sits at display row 4; minus 3 context.
-        assert_eq!(app.scroll_offset, 1);
+        assert_eq!(app.scroll_offset, DisplayRow::new(1));
 
         // Folding off: raw line space, change at 10 minus 3 context.
         let mut app = AppState::new(2, vec![false, false], ViewMode::SideBySide);
         app.prefs.fold_unchanged = false;
         super::move_file(1, &files, &mut app);
-        assert_eq!(app.scroll_offset, 7);
+        assert_eq!(app.scroll_offset, DisplayRow::new(7));
     }
 
     #[test]
@@ -2641,7 +2651,7 @@ mod tests {
         let mut app = AppState::new(2, vec![false, false], ViewMode::SideBySide);
         super::move_file(1, &files, &mut app);
 
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset, DisplayRow::new(0));
     }
 
     #[test]
@@ -2758,7 +2768,7 @@ mod tests {
             &["alpha", "new-line", "tail"],
         ))];
         let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
-        app.focused_hunk_lines = Some([1].into_iter().collect());
+        app.focused_hunk_lines = Some([RawLine::new(1)].into_iter().collect());
 
         app.toggle_view_mode(&files);
 
@@ -2778,7 +2788,7 @@ mod tests {
 
         let mut previous = AppState::new(2, vec![false, false], ViewMode::SideBySide);
         previous.file_index = 1;
-        previous.scroll_offset = 7;
+        previous.scroll_offset = DisplayRow::new(7);
 
         // After rebuild the previously-selected file moved to index 0.
         let mut moved_second = second.clone();
@@ -2793,7 +2803,7 @@ mod tests {
         );
 
         assert_eq!(state.file_index, 0);
-        assert_eq!(state.scroll_offset, 7);
+        assert_eq!(state.scroll_offset, DisplayRow::new(7));
     }
 
     #[test]
@@ -2801,12 +2811,12 @@ mod tests {
         let file = create_test_file(&["a"], &["A"]);
         let mut previous = AppState::new(3, vec![false, false, false], ViewMode::SideBySide);
         previous.file_index = 2;
-        previous.scroll_offset = 11;
+        previous.scroll_offset = DisplayRow::new(11);
 
         let state = AppState::rebuilt(&previous, &[file], vec![false], Some("gone.rs"));
 
         assert_eq!(state.file_index, 0);
-        assert_eq!(state.scroll_offset, 0);
+        assert_eq!(state.scroll_offset, DisplayRow::new(0));
     }
 
     #[test]
@@ -2993,7 +3003,7 @@ mod tests {
 
         app.jump_to_hunk(&files, 40, true);
         assert_eq!(app.file_index, 0);
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset, DisplayRow::new(0));
 
         app.jump_to_hunk(&files, 40, true);
         assert_eq!(app.file_index, 1);
@@ -3047,7 +3057,7 @@ mod tests {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let files = vec![create_test_file(&refs, &refs)];
         let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
-        app.scroll_offset = 5;
+        app.scroll_offset = DisplayRow::new(5);
         app.open_commit_overlay(commit_items(4));
 
         // Wheel down moves the overlay selection, not the body scroll.
@@ -3060,7 +3070,8 @@ mod tests {
         );
         assert_eq!(app.commit_overlay_view().unwrap().1, 1);
         assert_eq!(
-            app.scroll_offset, 5,
+            app.scroll_offset,
+            DisplayRow::new(5),
             "body scroll must not change under overlay"
         );
 
@@ -3104,7 +3115,11 @@ mod tests {
             app.file_index, 0,
             "tree wheel must not change the selection"
         );
-        assert_eq!(app.scroll_offset, 0, "tree wheel must not scroll the body");
+        assert_eq!(
+            app.scroll_offset,
+            DisplayRow::new(0),
+            "tree wheel must not scroll the body"
+        );
         assert!(app.tree_scroll() > 0, "tree wheel should scroll the tree");
 
         // Wheel back up moves toward the top.
@@ -3181,7 +3196,7 @@ mod tests {
             24,
         );
         assert!(
-            app.scroll_offset > 0,
+            app.scroll_offset > DisplayRow::new(0),
             "thumb drag should move the body scroll"
         );
         super::handle_mouse(
@@ -3197,13 +3212,41 @@ mod tests {
     fn thumb_hit_is_rightmost_column_inside_range() {
         // 100 rows of content, 10 visible: thumb starts at the track top when
         // not scrolled.
-        assert!(super::body_scrollbar_thumb_hit(79, 0, 80, 10, 100, 0));
+        assert!(super::body_scrollbar_thumb_hit(
+            79,
+            0,
+            80,
+            10,
+            100,
+            DisplayRow::new(0)
+        ));
         // Wrong column (not the rightmost) misses.
-        assert!(!super::body_scrollbar_thumb_hit(40, 0, 80, 10, 100, 0));
+        assert!(!super::body_scrollbar_thumb_hit(
+            40,
+            0,
+            80,
+            10,
+            100,
+            DisplayRow::new(0)
+        ));
         // A row below the thumb misses.
-        assert!(!super::body_scrollbar_thumb_hit(79, 9, 80, 10, 100, 0));
+        assert!(!super::body_scrollbar_thumb_hit(
+            79,
+            9,
+            80,
+            10,
+            100,
+            DisplayRow::new(0)
+        ));
         // Content fits the viewport: no scrollbar, so nothing hits.
-        assert!(!super::body_scrollbar_thumb_hit(79, 0, 80, 10, 8, 0));
+        assert!(!super::body_scrollbar_thumb_hit(
+            79,
+            0,
+            80,
+            10,
+            8,
+            DisplayRow::new(0)
+        ));
     }
 
     #[test]
@@ -3242,7 +3285,7 @@ mod tests {
             80,
             24,
         );
-        assert!(app.scroll_offset > 0);
+        assert!(app.scroll_offset > DisplayRow::new(0));
         super::handle_mouse(
             mouse(MouseEventKind::Up(MouseButton::Left), 200, 79),
             &files,
@@ -3268,16 +3311,28 @@ mod tests {
     fn autoscroll_offset_with_margin_leaves_visible_target_untouched() {
         // Target at row 10, viewport [5, 25), margin 3 → 5 is comfortably in
         // view (10 is ≥3 from both edges), so no movement.
-        let (next, changed) = autoscroll_offset_with_margin(5, 10, 20, 3, 1000);
-        assert_eq!(next, 5);
+        let (next, changed) = autoscroll_offset_with_margin(
+            DisplayRow::new(5),
+            DisplayRow::new(10),
+            20,
+            3,
+            DisplayRow::new(1000),
+        );
+        assert_eq!(next, DisplayRow::new(5));
         assert!(!changed);
     }
 
     #[test]
     fn autoscroll_offset_with_margin_scrolls_up_with_margin() {
         // Target above the viewport: top pulled to target - margin.
-        let (next, changed) = autoscroll_offset_with_margin(50, 12, 20, 3, 1000);
-        assert_eq!(next, 9);
+        let (next, changed) = autoscroll_offset_with_margin(
+            DisplayRow::new(50),
+            DisplayRow::new(12),
+            20,
+            3,
+            DisplayRow::new(1000),
+        );
+        assert_eq!(next, DisplayRow::new(9));
         assert!(changed);
     }
 
@@ -3285,17 +3340,29 @@ mod tests {
     fn autoscroll_offset_with_margin_scrolls_down_with_margin() {
         // Target below the viewport [0, 20): scroll so target + margin fits at
         // the bottom. target 30, margin 3 → top = 30 + 3 + 1 - 20 = 14.
-        let (next, changed) = autoscroll_offset_with_margin(0, 30, 20, 3, 1000);
-        assert_eq!(next, 14);
+        let (next, changed) = autoscroll_offset_with_margin(
+            DisplayRow::new(0),
+            DisplayRow::new(30),
+            20,
+            3,
+            DisplayRow::new(1000),
+        );
+        assert_eq!(next, DisplayRow::new(14));
         assert!(changed);
         // The target sits exactly `margin` rows from the bottom edge.
-        assert_eq!(30 - next, 20 - 1 - 3);
+        assert_eq!(30 - next.get(), 20 - 1 - 3);
     }
 
     #[test]
     fn autoscroll_offset_with_margin_clamps_to_max_scroll() {
-        let (next, changed) = autoscroll_offset_with_margin(0, 30, 20, 3, 8);
-        assert_eq!(next, 8);
+        let (next, changed) = autoscroll_offset_with_margin(
+            DisplayRow::new(0),
+            DisplayRow::new(30),
+            20,
+            3,
+            DisplayRow::new(8),
+        );
+        assert_eq!(next, DisplayRow::new(8));
         assert!(changed);
     }
 
@@ -3304,7 +3371,7 @@ mod tests {
         // Tall enough that raw line 20 can still sit at the top under the grown
         // viewport (rows=30 → body 24 → max_scroll 100-24 = 76 ≥ 20).
         let (files, mut app) = tall_unfolded_app(100);
-        app.scroll_offset = 20;
+        app.scroll_offset = DisplayRow::new(20);
         let anchor_before =
             super::raw_line_at(&app.current_display_rows(&files), app.scroll_offset);
 
@@ -3314,14 +3381,14 @@ mod tests {
 
         let anchor_after = super::raw_line_at(&app.current_display_rows(&files), app.scroll_offset);
         assert_eq!(anchor_after, anchor_before);
-        assert_eq!(app.scroll_offset, 20);
+        assert_eq!(app.scroll_offset, DisplayRow::new(20));
         assert!(!changed, "line 20 still fits, so offset is unchanged");
     }
 
     #[test]
     fn anchor_scroll_across_resize_clamps_when_growth_exceeds_content() {
         let (files, mut app) = tall_unfolded_app(40);
-        app.scroll_offset = 35;
+        app.scroll_offset = DisplayRow::new(35);
         // A tall terminal whose viewport exceeds what's left below line 35:
         // the offset must clamp down to the new max_scroll, not stay at 35.
         let changed = app.anchor_scroll_across_resize(&files, 60);
@@ -3339,13 +3406,13 @@ mod tests {
     #[test]
     fn autoscroll_to_line_with_margin_brings_offscreen_line_into_view() {
         let (files, mut app) = tall_unfolded_app(60);
-        app.scroll_offset = 0;
+        app.scroll_offset = DisplayRow::new(0);
         // Raw line 40 is well below a ~17-row viewport at rows=24.
-        let changed = app.autoscroll_to_line_with_margin(&files, 40, 24);
+        let changed = app.autoscroll_to_line_with_margin(&files, RawLine::new(40), 24);
         assert!(changed);
         let display_rows = app.current_display_rows(&files);
         let visible = super::visible_body_rows(&app, 24);
-        let target = super::display_row_for_line(&display_rows, 40);
+        let target = super::display_row_for_line(&display_rows, RawLine::new(40));
         // Target is now within the viewport.
         assert!(target >= app.scroll_offset && target < app.scroll_offset + visible);
     }
@@ -3353,10 +3420,10 @@ mod tests {
     #[test]
     fn autoscroll_to_line_with_margin_noop_when_already_visible() {
         let (files, mut app) = tall_unfolded_app(60);
-        app.scroll_offset = 10;
+        app.scroll_offset = DisplayRow::new(10);
         // Raw line 15 is comfortably inside [10, 10+visible).
-        let changed = app.autoscroll_to_line_with_margin(&files, 15, 24);
+        let changed = app.autoscroll_to_line_with_margin(&files, RawLine::new(15), 24);
         assert!(!changed);
-        assert_eq!(app.scroll_offset, 10);
+        assert_eq!(app.scroll_offset, DisplayRow::new(10));
     }
 }
