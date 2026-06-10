@@ -38,11 +38,20 @@ pub(crate) const LOG_PANEL_ROWS: usize = 5;
 const LOG_CAPACITY: usize = 200;
 const MOUSE_WHEEL_HORIZONTAL_COLUMNS: usize = 8;
 
-/// Which divider a mouse drag is resizing.
+/// What a mouse drag is currently manipulating: a resizable divider, or the
+/// body scrollbar thumb. `ScrollbarThumb` is the seam Lane C's scrollbar (C5)
+/// uses — its render sets this target on mousedown over the thumb, and the drag
+/// arm here maps the pointer's body row to a scroll offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DragTarget {
+pub(crate) enum DragTarget {
     TreeDivider,
     PaneDivider,
+    /// Dragging the vertical scrollbar thumb in the body region. The only
+    /// non-test constructor is [`AppState::begin_scrollbar_drag`], which Lane
+    /// C's scrollbar render (C5) calls on a thumb mousedown — that render isn't
+    /// on this branch yet, so allow the dead-code lint until it lands.
+    #[allow(dead_code)]
+    ScrollbarThumb,
 }
 
 /// One selectable row of the commit-browsing overlay.
@@ -467,6 +476,66 @@ impl AppState {
             Modal::Help(scroll) => scroll,
             _ => 0,
         }
+    }
+
+    /// Whether any full-screen modal/overlay is currently captured. Mouse
+    /// handling routes wheel/click to the overlay and swallows body events
+    /// while this is true.
+    pub(crate) fn modal_is_open(&self) -> bool {
+        !matches!(self.modal, Modal::None)
+    }
+
+    /// Scroll the help overlay by `delta` lines (clamped at the top). The lower
+    /// bound is enforced at render time against the help content height, so the
+    /// mouse path only needs to guard the top.
+    fn scroll_help(&mut self, delta: isize) {
+        if let Modal::Help(scroll) = &mut self.modal {
+            *scroll = (*scroll as isize + delta).max(0) as usize;
+        }
+    }
+
+    /// Move the commit-overlay selection by `delta`, clamped to the list.
+    fn move_commit_selection(&mut self, delta: isize) {
+        if let Modal::Commits(overlay) = &mut self.modal {
+            let last = overlay.items.len().saturating_sub(1) as isize;
+            overlay.selected = (overlay.selected as isize + delta).clamp(0, last) as usize;
+        }
+    }
+
+    /// Begin dragging the body scrollbar thumb (Lane C's scrollbar calls this
+    /// on mousedown over the thumb). The drag arm in `handle_mouse` then maps
+    /// pointer rows to scroll offsets until the button is released.
+    // Called by Lane C's scrollbar render (C5), which isn't on this branch yet.
+    #[allow(dead_code)]
+    pub(crate) fn begin_scrollbar_drag(&mut self) {
+        self.drag_target = Some(DragTarget::ScrollbarThumb);
+    }
+
+    /// Close the active modal (mouse click outside a list item, etc.).
+    fn close_modal(&mut self) {
+        self.modal = Modal::None;
+    }
+
+    /// Resolve a click at full-screen terminal row `row` in the commit overlay
+    /// to the item there, selecting it and returning a `PickCommit` effect. The
+    /// overlay reserves three header rows; items below scroll the same way the
+    /// renderer scrolls them (`tree_scroll_for_selection`). A click on a header
+    /// or empty row is a no-op (`None`).
+    fn pick_commit_at_row(&mut self, row: usize, body_line_count: usize) -> Option<Effect> {
+        let Modal::Commits(overlay) = &mut self.modal else {
+            return None;
+        };
+        const HEADER_ROWS: usize = 3;
+        if row < HEADER_ROWS {
+            return None;
+        }
+        let visible_rows = body_line_count.saturating_sub(HEADER_ROWS).max(1);
+        let scroll = tree_scroll_for_selection(overlay.selected, overlay.items.len(), visible_rows);
+        let clicked_index = scroll + (row - HEADER_ROWS);
+        let picked = overlay.items.get(clicked_index).cloned()?;
+        overlay.selected = clicked_index;
+        self.modal = Modal::None;
+        Some(Effect::PickCommit(picked))
     }
 
     /// Clear hunk focus and the current file's hunk anchor — every scroll or
@@ -1597,9 +1666,18 @@ pub(crate) fn handle_mouse(
     app: &mut AppState,
     columns: u16,
     rows: u16,
-) {
+) -> Effect {
+    // An open modal/overlay captures the mouse: the wheel scrolls the overlay,
+    // a click picks/closes it, and every body event is SWALLOWED. Without this,
+    // wheel/click events fell through and mutated body state hidden under the
+    // overlay (scroll offset, fold expansion, file selection) — a correctness
+    // bug, since the body isn't even visible.
+    if app.modal_is_open() {
+        return handle_modal_mouse(mouse, app, rows);
+    }
+
     if files.is_empty() {
-        return;
+        return Effect::None;
     }
 
     let current_file = &files[app.file_index];
@@ -1625,14 +1703,29 @@ pub(crate) fn handle_mouse(
         MouseEventKind::Drag(MouseButton::Left) => match app.drag_target {
             Some(DragTarget::TreeDivider) => {
                 app.prefs.tree_width = TreeWidth::new(column);
-                return;
+                return Effect::None;
             }
             Some(DragTarget::PaneDivider) => {
                 let body_start = layout.left_pane_start_column;
                 let body_width = layout.columns.saturating_sub(body_start).max(1);
                 let relative = column.saturating_sub(body_start);
                 app.prefs.split_percent = SplitPercent::new(relative * 100 / body_width);
-                return;
+                return Effect::None;
+            }
+            Some(DragTarget::ScrollbarThumb) => {
+                // Map the pointer's body row to a scroll offset proportionally:
+                // dragging the thumb from the top of the body to the bottom
+                // sweeps the whole document. Lane C's scrollbar (C5) initiates
+                // this drag via `begin_scrollbar_drag` on a thumb mousedown.
+                let body_top = layout.body_start_row;
+                let body_height = layout.body_line_count.max(1);
+                let relative = row
+                    .saturating_sub(body_top)
+                    .min(body_height.saturating_sub(1));
+                let max_scroll = max_scroll_for_current_file(files, app, rows);
+                app.scroll_offset = (relative * max_scroll) / body_height.saturating_sub(1).max(1);
+                app.clear_hunk_focus();
+                return Effect::None;
             }
             None => {}
         },
@@ -1643,21 +1736,21 @@ pub(crate) fn handle_mouse(
             // separator gap in side-by-side view.
             if layout.tree_width > 0 && column == layout.tree_width {
                 app.drag_target = Some(DragTarget::TreeDivider);
-                return;
+                return Effect::None;
             }
             if app.prefs.view_mode == ViewMode::SideBySide
                 && column > layout.left_pane_end_column
                 && column < layout.right_pane_start_column
             {
                 app.drag_target = Some(DragTarget::PaneDivider);
-                return;
+                return Effect::None;
             }
         }
         _ => {}
     }
 
     if row < layout.body_start_row || row > layout.body_end_row {
-        return;
+        return Effect::None;
     }
 
     // Click in the tree column selects that file.
@@ -1679,7 +1772,7 @@ pub(crate) fn handle_mouse(
             Some(TreeRow::Directory { .. }) => {}
             None => {}
         }
-        return;
+        return Effect::None;
     }
 
     // Click on a fold marker expands that fold.
@@ -1688,7 +1781,7 @@ pub(crate) fn handle_mouse(
         let clicked = app.scroll_offset + (row - layout.body_start_row);
         if let Some(crate::fold::BodyRow::Fold { first, .. }) = display_rows.get(clicked) {
             app.expand_fold(*first);
-            return;
+            return Effect::None;
         }
     }
 
@@ -1753,6 +1846,44 @@ pub(crate) fn handle_mouse(
         }
         _ => {}
     }
+
+    Effect::None
+}
+
+/// Mouse handling while a modal/overlay is open. The wheel scrolls the overlay,
+/// a left click picks a commit (commit overlay) or dismisses (help / a click
+/// off the commit list), and all other events are swallowed so nothing leaks
+/// through to the hidden body. Returns the effect a commit pick produces.
+fn handle_modal_mouse(mouse: MouseEvent, app: &mut AppState, rows: u16) -> Effect {
+    let body_line_count = get_body_line_count(rows as usize).max(1);
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if app.is_help_visible() {
+                app.scroll_help(-(MOUSE_WHEEL_SCROLL_LINES as isize));
+            } else {
+                app.move_commit_selection(-1);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if app.is_help_visible() {
+                app.scroll_help(MOUSE_WHEEL_SCROLL_LINES as isize);
+            } else {
+                app.move_commit_selection(1);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.is_help_visible() {
+                app.close_modal();
+            } else if let Some(effect) = app.pick_commit_at_row(mouse.row as usize, body_line_count)
+            {
+                return effect;
+            }
+            // A click off the commit list leaves the overlay open (matches the
+            // keyboard: only Enter/Esc/browse-key dismiss it).
+        }
+        _ => {}
+    }
+    Effect::None
 }
 
 #[cfg(test)]
@@ -2450,5 +2581,111 @@ mod tests {
         // Any non-scroll key dismisses.
         press(KeyCode::Esc, &mut app);
         assert!(!app.is_help_visible());
+    }
+
+    fn mouse(kind: super::MouseEventKind, row: u16, column: u16) -> super::MouseEvent {
+        super::MouseEvent {
+            kind,
+            row,
+            column,
+            modifiers: super::KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_commit_overlay_not_hidden_body() {
+        use super::{MouseButton, MouseEventKind};
+
+        // A tall file so a body wheel event would change scroll if it leaked.
+        let lines: Vec<String> = (0..40).map(|index| format!("line {index}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let files = vec![create_test_file(&refs, &refs)];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.scroll_offset = 5;
+        app.open_commit_overlay(commit_items(4));
+
+        // Wheel down moves the overlay selection, not the body scroll.
+        super::handle_mouse(
+            mouse(MouseEventKind::ScrollDown, 5, 5),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(app.commit_overlay_view().unwrap().1, 1);
+        assert_eq!(
+            app.scroll_offset, 5,
+            "body scroll must not change under overlay"
+        );
+
+        // A body left-click is swallowed (no fold/file mutation, overlay stays).
+        let effect = super::handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 10, 5),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert!(matches!(effect, super::Effect::None));
+        assert!(app.commit_overlay_view().is_some());
+    }
+
+    #[test]
+    fn mouse_click_on_commit_row_picks_it() {
+        use super::{MouseButton, MouseEventKind};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.open_commit_overlay(commit_items(3));
+
+        // Three header rows; the first item sits at row 3.
+        let effect = super::handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 4, 10),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        match effect {
+            super::Effect::PickCommit(super::CommitListItem::Commit(entry)) => {
+                assert_eq!(entry.short_sha, "sha1");
+            }
+            other => panic!("expected picked commit, got {other:?}"),
+        }
+        assert!(app.commit_overlay_view().is_none());
+    }
+
+    #[test]
+    fn scrollbar_thumb_drag_maps_row_to_scroll() {
+        use super::{MouseButton, MouseEventKind};
+
+        let lines: Vec<String> = (0..60).map(|index| format!("line {index}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let files = vec![create_test_file(&refs, &refs)];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+
+        // C5's scrollbar would call this on a thumb mousedown.
+        app.begin_scrollbar_drag();
+
+        // Dragging to the bottom of the body sweeps to max scroll; releasing
+        // ends the drag.
+        super::handle_mouse(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 200, 79),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            app.scroll_offset > 0,
+            "thumb drag should move the body scroll"
+        );
+        super::handle_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), 200, 79),
+            &files,
+            &mut app,
+            80,
+            24,
+        );
     }
 }

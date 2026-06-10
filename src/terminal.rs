@@ -405,7 +405,12 @@ where
                     Event::Mouse(mouse) => {
                         let (columns, rows) =
                             crossterm::terminal::size().context("failed to read terminal size")?;
-                        handle_mouse(mouse, &self.files, &mut self.app, columns, rows);
+                        // A click on a commit row in the overlay picks it.
+                        if let Effect::PickCommit(picked) =
+                            handle_mouse(mouse, &self.files, &mut self.app, columns, rows)
+                        {
+                            self.apply_commit_pick(picked);
+                        }
                         needs_redraw = true;
                     }
                     Event::Resize(_, _) => {
