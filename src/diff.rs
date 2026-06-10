@@ -2,7 +2,7 @@
 //!
 //! Discovers changed-file descriptors (`git diff --name-status`, rename-aware),
 //! then for every file builds the unified rows, the row-aligned side-by-side
-//! rows, and word-level emphasis ranges (Myers char-diff via `similar`). Git
+//! rows, and word-level emphasis ranges (Histogram char-diff via `similar`). Git
 //! work is batched — one `git diff --unified=0` for all add/delete line numbers
 //! and one `git cat-file --batch` for all blobs — and the per-file view
 //! construction runs in parallel with rayon.
@@ -844,11 +844,17 @@ pub(crate) fn build_unified_rows(
 }
 
 /// Changed-char ranges of a modified line pair via character-level diff
-/// (Myers, from the `similar` crate): each differing span is emphasized on
+/// (Histogram, from the `similar` crate): each differing span is emphasized on
 /// its side, so two separated edits highlight two spans instead of
 /// everything between them. Returns None when the lines are identical or so
 /// different that emphasis would cover most of both (the whole-line tint
 /// carries the signal better).
+///
+/// Histogram anchors on low-frequency characters, which keeps emphasis stable
+/// on lines dense with repeated punctuation (braces, commas, blank tokens)
+/// where Myers can wander. It is never worse than Myers on single-line pairs
+/// and short-circuits faster on lines with many repeated chars — relevant
+/// because this runs once per modified line in the rayon-parallel build.
 type LineEmphasisRanges = (Vec<(usize, usize)>, Vec<(usize, usize)>);
 
 pub(crate) fn compute_line_emphasis(old_line: &str, new_line: &str) -> Option<LineEmphasisRanges> {
@@ -856,7 +862,9 @@ pub(crate) fn compute_line_emphasis(old_line: &str, new_line: &str) -> Option<Li
         return None;
     }
 
-    let diff = similar::TextDiff::from_chars(old_line, new_line);
+    let diff = similar::TextDiff::configure()
+        .algorithm(similar::Algorithm::Histogram)
+        .diff_chars(old_line, new_line);
     let mut old_ranges: Vec<(usize, usize)> = Vec::new();
     let mut new_ranges: Vec<(usize, usize)> = Vec::new();
     let mut old_changed = 0usize;
@@ -1273,6 +1281,59 @@ mod tests {
     fn line_emphasis_skips_identical_and_disjoint_lines() {
         assert!(super::compute_line_emphasis("same", "same").is_none());
         assert!(super::compute_line_emphasis("abc", "xyz").is_none());
+    }
+
+    #[test]
+    fn line_emphasis_isolates_middle_token_amid_repeated_punctuation() {
+        // A code line dense with repeated punctuation (parens, commas, spaces)
+        // where only the middle argument changes. Histogram anchors on the
+        // surrounding low-frequency context so emphasis stays tight on `bar`
+        // -> `baz` and does not bleed into the identical `foo(...)`/`, qux)`
+        // edges.
+        let old = "    foo(bar, qux);";
+        let new = "    foo(baz, qux);";
+        let (old_ranges, new_ranges) = super::compute_line_emphasis(old, new).expect("ranges");
+
+        // `bar`/`baz` differ only in the final char (index 10). Emphasis must
+        // sit inside the argument, not span the shared `foo(`/`, qux);`.
+        assert!(!old_ranges.is_empty());
+        assert!(!new_ranges.is_empty());
+        assert!(
+            old_ranges.iter().all(|(s, e)| *s >= 8 && *e <= 11),
+            "old emphasis bled outside the changed token: {old_ranges:?}"
+        );
+        assert!(
+            new_ranges.iter().all(|(s, e)| *s >= 8 && *e <= 11),
+            "new emphasis bled outside the changed token: {new_ranges:?}"
+        );
+        // The shared leading `    foo(` (chars 0..8) is never emphasized.
+        assert!(old_ranges.iter().all(|(s, _)| *s >= 8));
+        assert!(new_ranges.iter().all(|(s, _)| *s >= 8));
+    }
+
+    #[test]
+    fn line_emphasis_repeated_tokens_emphasize_only_removed_span() {
+        // Deleting one repeated argument from a list of identical-looking
+        // tokens. The emphasis must mark a single contiguous removed span,
+        // not scatter across every repeat. (Regression guard for the
+        // algorithm swap — Myers and Histogram agree here, and must keep
+        // agreeing.)
+        let old = "call(x, x, x, x)";
+        let new = "call(x, x, x)";
+        let (old_ranges, new_ranges) = super::compute_line_emphasis(old, new).expect("ranges");
+
+        assert_eq!(
+            old_ranges.len(),
+            1,
+            "expected one removed span: {old_ranges:?}"
+        );
+        assert!(
+            new_ranges.is_empty(),
+            "deletion should not add new emphasis: {new_ranges:?}"
+        );
+        // Removed span length is the `, x` (3 chars) that disappeared.
+        let (s, e) = old_ranges[0];
+        assert_eq!(e - s, 3);
     }
 
     #[test]
