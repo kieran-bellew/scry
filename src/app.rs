@@ -33,6 +33,10 @@ use crate::{
 const MOUSE_WHEEL_SCROLL_LINES: usize = 3;
 /// Context lines kept above the first change when focusing it on file switch.
 const FILE_SWITCH_CONTEXT_LINES: usize = 3;
+/// Rows of breathing room kept between an autoscroll target and the viewport
+/// edge, so a focused hunk / match / line is not rendered flush against the
+/// top or bottom of the body.
+const AUTOSCROLL_MARGIN_ROWS: usize = 3;
 /// Rows the event-log panel occupies (1 separator + entries).
 pub(crate) const LOG_PANEL_ROWS: usize = 5;
 const LOG_CAPACITY: usize = 200;
@@ -391,6 +395,75 @@ impl AppState {
         self.refresh_search_matches_for_current_file(files);
         let new_rows = self.current_display_rows(files);
         self.scroll_offset = display_row_for_line(&new_rows, anchor);
+    }
+
+    /// Re-anchor the scroll position across a terminal resize so the user keeps
+    /// looking at the *same content line*, not the same row index.
+    ///
+    /// The display-row list is geometry of the diff, independent of terminal
+    /// size, so the raw line at the top of the viewport is stable across a
+    /// resize. What changes is the viewport height (`get_body_line_count`) and
+    /// therefore `max_scroll`: when the terminal grows, the old offset would be
+    /// clamped up, pushing the anchored content down and out of the top row —
+    /// permanently, since shrinking again does not restore it.
+    ///
+    /// We capture the top raw line *before* the resize, then re-derive the
+    /// offset from it against the new viewport and clamp. The anchored line
+    /// returns to (at/near) the top. `new_rows` is the terminal height *after*
+    /// the resize. Returns whether the offset actually moved.
+    pub(crate) fn anchor_scroll_across_resize(
+        &mut self,
+        files: &[DiffFileView],
+        new_rows: u16,
+    ) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        let display_rows = self.current_display_rows(files);
+        let anchor = raw_line_at(&display_rows, self.scroll_offset);
+        let target = display_row_for_line(&display_rows, anchor);
+        let max_scroll = max_scroll_for_current_file(files, self, new_rows);
+        let next_offset = target.min(max_scroll);
+        let changed = next_offset != self.scroll_offset;
+        self.scroll_offset = next_offset;
+
+        // If a hunk is focused, the top-line anchor can still push it off the
+        // bottom when the viewport shrinks. Pull it back into view with margin
+        // so the highlighted hunk stays visible across the resize.
+        let focus_changed = self
+            .focused_hunk_lines
+            .as_ref()
+            .and_then(|lines| lines.iter().min().copied())
+            .map(|first| self.autoscroll_to_line_with_margin(files, first, new_rows))
+            .unwrap_or(false);
+
+        changed || focus_changed
+    }
+
+    /// Scroll just enough to bring the display row showing `raw_line` into the
+    /// viewport plus [`AUTOSCROLL_MARGIN_ROWS`] of margin, leaving the offset
+    /// untouched when the line is already comfortably visible. Returns whether
+    /// the offset moved. See [`autoscroll_offset_with_margin`].
+    pub(crate) fn autoscroll_to_line_with_margin(
+        &mut self,
+        files: &[DiffFileView],
+        raw_line: usize,
+        rows: u16,
+    ) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        let display_rows = self.current_display_rows(files);
+        let target = display_row_for_line(&display_rows, raw_line);
+        let (next, changed) = autoscroll_offset_with_margin(
+            self.scroll_offset,
+            target,
+            visible_body_rows(self, rows),
+            AUTOSCROLL_MARGIN_ROWS,
+            max_scroll_for_current_file(files, self, rows),
+        );
+        self.scroll_offset = next;
+        changed
     }
 
     pub(crate) fn reviewed_flags(&self) -> &[bool] {
@@ -1191,12 +1264,52 @@ impl AppState {
     }
 }
 
+/// Number of body display rows visible at once for the given terminal height,
+/// i.e. the diff viewport height after the header/footer and the event-log
+/// panel are subtracted. Always at least 1.
+fn visible_body_rows(app: &AppState, rows: u16) -> usize {
+    get_body_line_count(rows as usize)
+        .saturating_sub(app.log_rows())
+        .max(1)
+}
+
 fn max_scroll_for_current_file(files: &[DiffFileView], app: &AppState, rows: u16) -> usize {
     let display_rows = app.current_display_rows(files);
-    let body_line_count = get_body_line_count(rows as usize)
-        .saturating_sub(app.log_rows())
-        .max(1);
-    display_rows.len().saturating_sub(body_line_count)
+    display_rows
+        .len()
+        .saturating_sub(visible_body_rows(app, rows))
+}
+
+/// Smallest scroll offset that brings display row `target` into the viewport
+/// `[offset, offset + visible)` with `margin` rows of breathing room at the
+/// near edge, without scrolling further than needed.
+///
+/// If the target is already comfortably in view (at least `margin` from both
+/// edges) the offset is unchanged. Otherwise it scrolls just enough: up so the
+/// target sits `margin` from the top, or down so it sits `margin` from the
+/// bottom. The result is clamped to `[0, max_scroll]`. Returns the new offset
+/// and whether it differs from `current`.
+fn autoscroll_offset_with_margin(
+    current: usize,
+    target: usize,
+    visible: usize,
+    margin: usize,
+    max_scroll: usize,
+) -> (usize, bool) {
+    // Keep the margin meaningful on short viewports: never reserve so much that
+    // the target could not be shown at all.
+    let margin = margin.min(visible.saturating_sub(1) / 2);
+    let next = if target < current + margin {
+        // Above the top margin (or above the viewport entirely): pull the top up.
+        target.saturating_sub(margin)
+    } else if target + margin >= current + visible {
+        // Below the bottom margin: push the top down so the target + margin fits.
+        (target + margin + 1).saturating_sub(visible)
+    } else {
+        current
+    };
+    let next = next.min(max_scroll);
+    (next, next != current)
 }
 
 /// Body-relative `[start, start+len)` row range of the vertical scrollbar
@@ -1253,14 +1366,19 @@ fn move_file(delta: isize, files: &[DiffFileView], app: &mut AppState) -> bool {
     false
 }
 
-fn move_scroll(delta: isize, files: &[DiffFileView], app: &mut AppState, rows: u16) {
+/// Scroll by `delta` display rows, clamped to `[0, max_scroll]`. Returns whether
+/// the offset actually changed (callers can skip redundant work on a no-op, e.g.
+/// at the top/bottom of a file).
+fn move_scroll(delta: isize, files: &[DiffFileView], app: &mut AppState, rows: u16) -> bool {
     let max_scroll = max_scroll_for_current_file(files, app, rows);
     let previous_offset = app.scroll_offset;
     let next_offset = (app.scroll_offset as isize + delta).clamp(0, max_scroll as isize) as usize;
     app.scroll_offset = next_offset;
-    if next_offset != previous_offset {
+    let changed = next_offset != previous_offset;
+    if changed {
         app.clear_hunk_focus();
     }
+    changed
 }
 
 fn scroll_to_top(app: &mut AppState) {
@@ -1992,8 +2110,8 @@ fn handle_modal_mouse(mouse: MouseEvent, app: &mut AppState, rows: u16) -> Effec
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, build_search_match_line_indexes, next_match_index, reconstruct_file_diff,
-        reconstruct_focused_hunk,
+        AppState, autoscroll_offset_with_margin, build_search_match_line_indexes, next_match_index,
+        reconstruct_file_diff, reconstruct_focused_hunk,
     };
     use crate::model::{
         DiffFileDescriptor, DiffFileView, FileContentSource, PaneOffsets, ViewMode,
@@ -2910,5 +3028,112 @@ mod tests {
             24,
         );
         assert_eq!(app.drag_target, None);
+    }
+
+    /// A `lines`-row file with no folding, so display rows map 1:1 to raw lines
+    /// and viewport math is deterministic.
+    fn tall_unfolded_app(lines: usize) -> (Vec<DiffFileView>, AppState) {
+        let text: Vec<String> = (0..lines).map(|index| format!("line {index}")).collect();
+        let refs: Vec<&str> = text.iter().map(String::as_str).collect();
+        let files = vec![create_test_file(&refs, &refs)];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.prefs.fold_unchanged = false;
+        (files, app)
+    }
+
+    #[test]
+    fn autoscroll_offset_with_margin_leaves_visible_target_untouched() {
+        // Target at row 10, viewport [5, 25), margin 3 → 5 is comfortably in
+        // view (10 is ≥3 from both edges), so no movement.
+        let (next, changed) = autoscroll_offset_with_margin(5, 10, 20, 3, 1000);
+        assert_eq!(next, 5);
+        assert!(!changed);
+    }
+
+    #[test]
+    fn autoscroll_offset_with_margin_scrolls_up_with_margin() {
+        // Target above the viewport: top pulled to target - margin.
+        let (next, changed) = autoscroll_offset_with_margin(50, 12, 20, 3, 1000);
+        assert_eq!(next, 9);
+        assert!(changed);
+    }
+
+    #[test]
+    fn autoscroll_offset_with_margin_scrolls_down_with_margin() {
+        // Target below the viewport [0, 20): scroll so target + margin fits at
+        // the bottom. target 30, margin 3 → top = 30 + 3 + 1 - 20 = 14.
+        let (next, changed) = autoscroll_offset_with_margin(0, 30, 20, 3, 1000);
+        assert_eq!(next, 14);
+        assert!(changed);
+        // The target sits exactly `margin` rows from the bottom edge.
+        assert_eq!(30 - next, 20 - 1 - 3);
+    }
+
+    #[test]
+    fn autoscroll_offset_with_margin_clamps_to_max_scroll() {
+        let (next, changed) = autoscroll_offset_with_margin(0, 30, 20, 3, 8);
+        assert_eq!(next, 8);
+        assert!(changed);
+    }
+
+    #[test]
+    fn anchor_scroll_across_resize_keeps_top_line_when_growing() {
+        // Tall enough that raw line 20 can still sit at the top under the grown
+        // viewport (rows=30 → body 24 → max_scroll 100-24 = 76 ≥ 20).
+        let (files, mut app) = tall_unfolded_app(100);
+        app.scroll_offset = 20;
+        let anchor_before =
+            super::raw_line_at(&app.current_display_rows(&files), app.scroll_offset);
+
+        // Grow the terminal. The same content line stays at the top — offset is
+        // unchanged because it still fits within the new max_scroll.
+        let changed = app.anchor_scroll_across_resize(&files, 30);
+
+        let anchor_after = super::raw_line_at(&app.current_display_rows(&files), app.scroll_offset);
+        assert_eq!(anchor_after, anchor_before);
+        assert_eq!(app.scroll_offset, 20);
+        assert!(!changed, "line 20 still fits, so offset is unchanged");
+    }
+
+    #[test]
+    fn anchor_scroll_across_resize_clamps_when_growth_exceeds_content() {
+        let (files, mut app) = tall_unfolded_app(40);
+        app.scroll_offset = 35;
+        // A tall terminal whose viewport exceeds what's left below line 35:
+        // the offset must clamp down to the new max_scroll, not stay at 35.
+        let changed = app.anchor_scroll_across_resize(&files, 60);
+        let max_scroll = super::max_scroll_for_current_file(&files, &app, 60);
+        assert_eq!(app.scroll_offset, max_scroll);
+        assert!(changed);
+    }
+
+    #[test]
+    fn anchor_scroll_across_resize_is_noop_on_empty() {
+        let mut app = AppState::new(0, vec![], ViewMode::SideBySide);
+        assert!(!app.anchor_scroll_across_resize(&[], 40));
+    }
+
+    #[test]
+    fn autoscroll_to_line_with_margin_brings_offscreen_line_into_view() {
+        let (files, mut app) = tall_unfolded_app(60);
+        app.scroll_offset = 0;
+        // Raw line 40 is well below a ~17-row viewport at rows=24.
+        let changed = app.autoscroll_to_line_with_margin(&files, 40, 24);
+        assert!(changed);
+        let display_rows = app.current_display_rows(&files);
+        let visible = super::visible_body_rows(&app, 24);
+        let target = super::display_row_for_line(&display_rows, 40);
+        // Target is now within the viewport.
+        assert!(target >= app.scroll_offset && target < app.scroll_offset + visible);
+    }
+
+    #[test]
+    fn autoscroll_to_line_with_margin_noop_when_already_visible() {
+        let (files, mut app) = tall_unfolded_app(60);
+        app.scroll_offset = 10;
+        // Raw line 15 is comfortably inside [10, 10+visible).
+        let changed = app.autoscroll_to_line_with_margin(&files, 15, 24);
+        assert!(!changed);
+        assert_eq!(app.scroll_offset, 10);
     }
 }

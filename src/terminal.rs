@@ -480,7 +480,14 @@ where
                         }
                         needs_redraw = true;
                     }
-                    Event::Resize(_, _) => {
+                    Event::Resize(_, rows) => {
+                        // Preserve *what the user is looking at* across the
+                        // resize, not the raw row index: re-anchor the scroll
+                        // offset to the same content line against the new
+                        // viewport height. Without this, growing the terminal
+                        // clamps the offset up and the top line drifts away
+                        // permanently. `rows` is the new terminal height.
+                        self.app.anchor_scroll_across_resize(&self.files, rows);
                         needs_redraw = true;
                     }
                     Event::FocusGained | Event::FocusLost | Event::Paste(_) => {}
