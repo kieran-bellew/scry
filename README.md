@@ -2,6 +2,8 @@
 
 `scry` is a Rust TUI: interactive, side-by-side file review for git diffs with per-file navigation, vertical and horizontal scrolling, syntax highlighting, and added/deleted line tinting.
 
+The name nods to *scrying* — gazing into a surface to perceive what's hidden — and echoes *scrutinize*: scry peers into a diff to surface exactly what changed.
+
 ## Quickstart
 
 Choose one install method:
@@ -102,6 +104,7 @@ changing anything.
 - Inline highlighting of search matches
 - `o` opens the current file in your editor at the visible line (GUI editors: cursor/code/zed/subl get a line jump; set `SCRY_EDITOR` to override `$EDITOR`)
 - `y` copies the current file path to the clipboard (OSC 52, works over SSH)
+- `Y` copies the focused hunk's diff to the clipboard; `ctrl-y` copies the whole-file diff (valid unified-diff text)
 - Tree directory headers collapse/expand on click (▸/▾ markers)
 - `f` fuzzy go-to-file (`t` still works as an alias): type to filter the tree (fzf-style subsequence match), Enter jumps to the first hit, Esc cancels
 - `b` commit browsing: pick any commit of the range to review it in isolation (`parent..commit`); when the range is empty the overlay lists recent commits from `HEAD` instead
@@ -120,10 +123,15 @@ changing anything.
 - Side-by-side panes are row-aligned: a deletion sits opposite its replacement and insertions leave a blank row on the other side, so the panes never drift
 - Review notes: `c` records a note at the visible line (amber gutter bar marks noted lines), `ctrl-n` copies all notes as `path:line: text`, and `scry --export-notes` prints them to stdout — paste into a PR, chat, or an agent prompt
 - Side-by-side panes with independent horizontal scroll offsets
+- A 1-column scrollbar thumb on the body, file tree, and help overlay; drag the body thumb to scroll
+- Diff rebuilds (refresh, commit-pick, scope-back) run on a worker thread with a footer spinner, so the UI stays scrollable instead of freezing; refresh failures surface to the footer and the watch debounce backs off exponentially
+- Session memory: reopening the same comparison restores the current file and scroll position (stored under `.git/scry/`)
+- Mouse wheel and clicks respect open overlays — the wheel scrolls the overlay and body events are swallowed underneath it
+- `scry -- <pathspec>` limits the review (and the comparison cache) to matching paths
 - Keyboard and mouse navigation (including wheel + shift-wheel)
 - Vim-like motion navigation (`h`/`j`/`k`/`l`, `g`/`G`, `Ctrl+u`/`Ctrl+d`)
 - Configurable key bindings
-- In-diff search (`/` + Enter, then `n` / `N` to navigate matches)
+- In-diff search (`/` + Enter, then `n` / `N` to navigate matches); `Esc` in normal mode clears an applied search
 - Per-file reviewed toggles (`r`) with local persistence under `.git`
 - Language-aware syntax highlighting and line-level add/delete tinting
 
@@ -158,12 +166,20 @@ scry --unified
 scry --tree
 scry --theme dark
 scry --config ~/.config/scry/config.toml
+scry -- src/ docs/            # limit the review to matching pathspecs
 ```
 
 Show help:
 
 ```bash
 scry --help
+```
+
+Shell completions and a man page are generated from the CLI definition:
+
+```bash
+scry generate-completions zsh > _scry      # bash | zsh | fish | powershell | elvish
+scry generate-man > scry.1
 ```
 
 ## Local Build and Usage Flow
@@ -213,6 +229,11 @@ Theme selection:
 - By default, `scry` prefers a dark syntax theme (better for black/dark terminals).
 - Use `--theme auto|dark|light` to control rendering for your terminal.
 - `--theme` takes precedence over `SCRY_THEME=dark|light`.
+- `SCRY_COLORBLIND=1` swaps the red/green diff palette for a blue/orange one.
+- `NO_COLOR` (any value) disables styling. `SCRY_COLOR=256|truecolor|none` overrides
+  color-depth detection; otherwise truecolor is used when `COLORTERM` advertises it
+  and quantized to the 256-color palette when it doesn't.
+- Colors can be overridden per-field via a `[theme]` config section (below).
 
 Key binding config:
 
@@ -222,6 +243,8 @@ Key binding config:
 - Supported actions: `quit`, `previous_file`, `next_file`, `scroll_up`, `scroll_down`, `page_up`, `page_down`, `top`, `bottom`, `search`, `next_match`, `previous_match`, `next_hunk`, `previous_hunk`, `toggle_reviewed`, `refresh`, `toggle_view`, `toggle_tree`, `toggle_folds`, `open_editor`, `copy_path`, `goto_file`, `help`, `expand_fold`, `tree_narrower`, `tree_wider`, `split_left`, `split_right`, `toggle_log`, `add_note`, `export_notes`, `browse_commits`, `scope_back`
 - Key names: printable characters (`"j"`, including a literal `"-"`), arrows (`"left"`), `"tab"` / `"backtab"`, paging keys (`"pageup"`), modifiers (`"ctrl-u"`, `"alt-j"`)
 - Entries under `[keybindings]` replace that action's defaults; omitted actions keep default bindings
+- An action can bind multiple keys via an array (`next_file = ["l", "right", "tab"]`); `"none"` or `[]` unbinds it
+- The config is parsed strictly: a misspelled section, key, or theme color is a hard error rather than being silently ignored
 
 ```toml
 [ui]
@@ -235,8 +258,25 @@ watch = false          # auto-refresh on file changes
 
 [keybindings]
 page_down = "J"
-page_up = "K"
+page_up = ["K", "pageup"]   # a string or an array of keys; "none"/[] unbinds
+toggle_log = "none"         # disable the default binding
+
+[theme]
+# Per-field color overrides on top of the resolved dark/light theme.
+# Values are "#rrggbb" / "#rgb" hex or a named ANSI color (red, bright-blue, …).
+# Any omitted field falls through to the default; a misspelled key errors.
+accent          = "#4ec9b0"
+selected_bg     = "#2d4f4a"
+status_added    = "green"
+search_match_bg = "#5a4a00"
+diff_add_bg     = "#16301c"
+diff_del_bg     = "#3a1d1d"
 ```
+
+Theme override keys (all optional): `accent`, `chrome`, `selected_bg`, `reviewed`,
+`gutter`, `status_added`, `status_deleted`, `status_renamed`, `status_modified`,
+`search_match_bg`, `search_match_fg`, `diff_del_bg`, `diff_add_bg`,
+`diff_del_bg_focused`, `diff_add_bg_focused`, `diff_del_emphasis`, `diff_add_emphasis`.
 
 Custom syntax grammars:
 
@@ -251,6 +291,11 @@ Search and reviewed workflow:
 - Press `Enter` to apply the query, then use `n` / `N` to jump matches.
 - Press `r` to mark the current file reviewed/unreviewed.
 - Reviewed state is persisted locally in `.git/scry/reviewed/` and keyed by comparison scope + file content hash.
+
+Diagnostics:
+
+- On a panic, `scry` restores the terminal and writes a crash report (build version, location, message, backtrace) to `$XDG_STATE_HOME/scry/` (falling back to `~/.local/state/scry/`).
+- Set `SCRY_LOG` to enable file logging to the same state dir (e.g. `SCRY_LOG=debug` or `SCRY_LOG=debug=/path/to/log`). Logs go to a file, never stderr, so they can't corrupt the TUI.
 
 ## Contributing
 

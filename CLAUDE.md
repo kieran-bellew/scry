@@ -29,7 +29,7 @@ just run -- <args>  # run from source against the current repo
 `model` (shared types) → `terminal`/`app` (event loop + state) → `render` (frame). The
 `ReviewSession` event loop lives in `terminal.rs`; `app.rs` holds the `AppState` state machine
 whose `dispatch_action` returns an `Effect` for the event loop to carry out;
-`render.rs::render_frame(&AppState, files, RenderCtx)` is a pure function of state.
+`render/mod.rs::render_frame(&AppState, files, RenderCtx)` is a pure function of state.
 
 ## Conventions & invariants
 
@@ -41,9 +41,9 @@ whose `dispatch_action` returns an `Effect` for the event loop to carry out;
 - **The display-row memo (`Caches`, `Rc`-shared) must be reused**, not rebuilt — the keypress
   handler and renderer share the same build, keyed by file/view/fold/generation.
 - **`fold.rs` owns the display-row ↔ raw-line mapping; `text.rs` owns column/char width math.**
-  Never inline those conversions in `render.rs`/`app.rs` — search and hunk navigation must resolve
+  Never inline those conversions in `render/mod.rs`/`app.rs` — search and hunk navigation must resolve
   through `fold.rs`, and all horizontal math through `text.rs` (CJK/emoji widths).
-- **Render snapshot tests** (`render.rs` tests, `assert_fills_terminal`) assert every line pads to
+- **Render snapshot tests** (`render/mod.rs` tests, `assert_fills_terminal`) assert every line pads to
   the exact terminal width — layout changes that under-fill a line will fail them.
 - **Bundled grammar names are load-bearing.** Syntaxes in `assets/syntaxes/` are named
   `"X (scry)"` (e.g. `"TSX (scry)"`, `"Dotenv (scry)"`) and those literals are matched in
@@ -52,19 +52,25 @@ whose `dispatch_action` returns an `Effect` for the event loop to carry out;
 
 ## Adding a keybinding / action
 
-1. `config.rs` — add an `Action` variant, a default `KeyBinding`, and its name in `parse_action`.
+1. `config.rs` — add an `Action` variant and its row in the `const ACTIONS` table
+   (name, default keys, help); the exhaustive match makes a missing row a compile error.
 2. `app.rs` — handle it in a `dispatch_action` arm (return an `Effect` if the event loop must act).
-3. `render.rs` — add the help-overlay entry.
+3. `render/mod.rs` — add the help-overlay entry.
 4. Document it in the README keymap.
 
 ## Persistence & environment
 
 - Review marks: `.git/scry/reviewed/` (keyed by comparison scope + content hash, rename-stable).
 - Notes: `.git/scry/notes/`.
-- Config: `~/.config/scry/config.toml` (or `$XDG_CONFIG_HOME/scry/config.toml`) — `[ui]` defaults
-  overridden by CLI flags, `[keybindings]` per-action overrides.
-- Env: `SCRY_EDITOR` (editor used by open-in-editor, read in `terminal.rs`), `SCRY_THEME`
-  (highlight theme, read in `render.rs`).
+- Session: `.git/scry/` current-file + scroll restore, keyed by comparison scope (`session.rs`).
+- Config: `~/.config/scry/config.toml` (or `$XDG_CONFIG_HOME/scry/config.toml`), parsed with
+  `toml` + `serde` `deny_unknown_fields` (misspelled keys/sections error) — `[ui]` defaults
+  overridden by CLI flags, `[keybindings]` per-action overrides (arrays + `"none"`/`[]` unbind),
+  `[theme]` per-field color overrides.
+- Crash reports + `SCRY_LOG` file logging live in `diagnostics.rs` (XDG state dir, never stderr).
+- Env: `SCRY_EDITOR` (open-in-editor, read in `terminal.rs`), `SCRY_THEME` (highlight theme),
+  `SCRY_COLORBLIND` (blue/orange palette), `NO_COLOR` / `SCRY_COLOR` (color-depth, `render/theme.rs`),
+  `SCRY_LOG` (file logging level/path).
 
 ## Commits & docs
 

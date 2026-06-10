@@ -8,7 +8,7 @@ direction — git → model → render — and all terminal state lives in a sin
 
 ## Pipeline at a glance
 
-```
+```text
 cli ──▶ git ───────▶ diff ──────▶ model ──▶ terminal ──▶ render
 (args)  (resolve     (descriptors  (DiffFile   (event      (frame)
         comparison)   + views)      View)       loop)
@@ -34,13 +34,17 @@ cli ──▶ git ───────▶ diff ──────▶ model ─�
 
 ### Entry & orchestration
 
-- **`src/main.rs`** — binary entrypoint; prints errors and sets the exit code.
+- **`src/main.rs`** — binary entrypoint; installs the crash-file panic hook and
+  `SCRY_LOG` file logging, handles the hidden `generate-completions`/`generate-man`
+  subcommands, then runs the pipeline, printing the full error chain (`{error:#}`)
+  and setting the exit code.
 - **`src/lib.rs`** — `run()`: wires the pipeline together. Parses CLI, resolves
   the comparison, builds the rebuild/re-resolve closures used by watch mode, and
   hands control to the terminal layer. `resolve_full_comparison()` is factored
   out so watch-mode refreshes can re-resolve from scratch.
 - **`src/cli.rs`** — clap definitions; validates flags into `CliOptions`
-  (also handles `--export-notes`, which prints notes and exits without a TUI).
+  (also handles `--export-notes`, which prints notes and exits without a TUI, the
+  trailing `-- <pathspec>` argument, and the hidden completion/man generators).
 
 ### Git & comparison
 
@@ -92,14 +96,22 @@ cli ──▶ git ───────▶ diff ──────▶ model ─�
 
 ### Rendering & input
 
-- **`src/render.rs`** — layout math (`FrameLayout`) and frame drawing.
-  `render_frame` takes `&AppState`, the file views, and a `RenderCtx` (the
-  inputs that don't live in `AppState`: comparison, keybindings, highlight
-  cache, noted lines, terminal size, watch/scope flags), and is split into
-  `render_header` / `render_body_rows` / `render_footer`. Resolves syntax spans
-  through the highlight cache over the visible column window, drawing the header
-  (hunk counter, scope/changed flags), body (side-by-side or unified), tree
-  sidebar, log panel, help and commit overlays, and the footer.
+- **`src/render/mod.rs`** — frame drawing. `render_frame` takes `&AppState`, the
+  file views, and a `RenderCtx` (the inputs that don't live in `AppState`:
+  comparison, keybindings, highlight cache, noted lines, terminal size,
+  watch/scope flags), and is split into `render_header` / `render_body_rows` /
+  `render_footer`. Resolves syntax spans through the highlight cache over the
+  visible column window, drawing the header (hunk counter, scope/changed flags),
+  body (side-by-side or unified), tree sidebar, log panel, help and commit
+  overlays, the styled footer legend, and the 1-column scrollbar thumb
+  (`scrollbar_thumb_range`, shared with the app's drag hit-test).
+- **`src/render/theme.rs`** — the semantic `UiTheme` (chrome, accent,
+  selected_bg, status, search, gutter, diff colors) with dark/light/colorblind
+  variants resolved once via `LazyLock`, a `NO_COLOR`/256-color `ColorMode`
+  fallback, and `[theme]` config overrides merged in from `config.rs`.
+- **`src/render/layout.rs`** — `FrameLayout` geometry and the clamped
+  `TreeWidth`/`SplitPercent` newtypes, extracted to break the app↔render cycle
+  (re-exported from `render` so existing paths resolve unchanged).
 - **`src/app.rs`** — all terminal state (`AppState`) and the keypress state
   machine. State is grouped into `ViewPrefs` (view mode, tree/split sizing,
   fold/log toggles), `ReviewState`, `SearchState`, `Caches` (the `Rc`-shared
@@ -112,14 +124,28 @@ cli ──▶ git ───────▶ diff ──────▶ model ─�
 - **`src/terminal.rs`** — TUI lifecycle and the `ReviewSession` event loop,
   which owns the file views, the current/original comparisons, the review/note
   stores, the highlight cache, and the `AppState`. `run` polls crossterm events,
-  drives the filesystem watcher (debounced), `refresh`es files, re-resolves the
-  comparison when refs move during watch, `apply_scope`s commit-scope changes,
-  and copies to the clipboard (native tool + OSC 52 fallback).
+  drives the filesystem watcher (exponential-backoff debounce), and dispatches
+  each `Effect` through `apply_effect` so `run` itself is pure scheduling.
+  Diff rebuilds (refresh, commit-pick, scope-back) run on a worker thread over an
+  mpsc channel mirroring the watcher; the UI stays interactive with a spinner
+  while pending, stale input is drained on swap, and a monotonic sequence drops
+  superseded results. Copies go to the clipboard (native tool + OSC 52 fallback).
 
 ### Persistence
 
-- **`src/config.rs`** — loads `config.toml`: the `[ui]` section (persistent
-  defaults overridden by CLI flags) and `[keybindings]` (per-action overrides).
+- **`src/config.rs`** — loads `config.toml` via `toml` + `serde` with
+  `deny_unknown_fields` (misspelled sections/keys error): the `[ui]` section
+  (persistent defaults overridden by CLI flags), `[keybindings]` (per-action
+  overrides, multi-key arrays, `"none"`/`[]` unbind), and `[theme]` color
+  overrides. A single `const ACTIONS` table is the source of truth for every
+  bindable action (name, default keys, help), enforced exhaustive against the
+  `Action` enum, replacing the four previously hand-synced lists.
+- **`src/session.rs`** — restores the current file + scroll position on reopen,
+  keyed by comparison scope, in a small store under `.git/scry/` (graceful
+  fallback when absent).
+- **`src/diagnostics.rs`** — the panic hook (build-stamped crash report to the
+  XDG state dir, restoring the terminal first) and `SCRY_LOG` file logging
+  (never stderr).
 - **`src/review.rs`** — `ReviewStore` under `.git/scry/reviewed/`. Reviewed marks
   are keyed by comparison scope + file content hash (path-stable across renames),
   so a file that changes after review is flagged rather than silently re-marked.
@@ -167,11 +193,13 @@ cli ──▶ git ───────▶ diff ──────▶ model ─�
 
 - **New comparison strategy** → add a resolver in `git.rs`, a variant in the
   CLI strategy enum (`cli.rs` / `model.rs`), and wire it in `resolve_comparison`.
-- **New keybinding/action** → add an `Action` variant (`config.rs`), a default
-  binding, handle it in `app.rs::handle_keypress`, and document it in the help
-  overlay (`render.rs`) and README keymap.
-- **New view affordance** → most rendering changes live in `render.rs`; if they
-  introduce a new coordinate mapping, put the mapping in `fold.rs`/`tree.rs`,
+- **New keybinding/action** → add an `Action` variant plus its row in the
+  `ACTIONS` table (`config.rs`) — the exhaustive match makes a missing row a
+  compile error — handle it in `app.rs::handle_keypress`, and document it in the
+  help overlay (`render/mod.rs`) and README keymap.
+- **New view affordance** → most rendering changes live in `render/mod.rs`;
+  theme colors go in `render/theme.rs` and geometry in `render/layout.rs`; if
+  they introduce a new coordinate mapping, put the mapping in `fold.rs`/`tree.rs`,
   never inline in the renderer.
 - **New persisted state** → follow `review.rs`/`note.rs`: a small store under
   `.git/scry/`, keyed by comparison scope where it should not leak across ranges.
