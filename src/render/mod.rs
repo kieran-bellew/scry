@@ -32,8 +32,10 @@ use ratatui::{
 use std::sync::{LazyLock, OnceLock};
 use syntect::highlighting::{Theme, ThemeSet};
 
+use regex::Regex;
+
 use crate::{
-    app::{AppState, CommitListItem},
+    app::{AppState, CommitListItem, SearchMatcher},
     config::{Action, KeyBindings},
     fold::{BodyRow, build_hunk_start_lines, raw_line_at},
     highlight::{HighlightCache, Side, StyledRanges},
@@ -295,16 +297,17 @@ fn overlay_scrollbar(lines: &mut [Line<'static>], width: usize, range: Option<(u
 /// layer so the footer can show "N matches in M files" without depending on the
 /// per-current-file search state owned by `AppState`. A line counts once even
 /// if the query occurs multiple times on it, matching the per-file match model.
-fn search_match_summary(files: &[DiffFileView], query: &str) -> (usize, usize) {
-    if query.is_empty() {
+fn search_match_summary(files: &[DiffFileView], matcher: Option<&SearchMatcher>) -> (usize, usize) {
+    let Some(matcher) = matcher else {
         return (0, 0);
-    }
+    };
+    let regex = matcher.regex();
     let mut total_lines = 0usize;
     let mut files_with_matches = 0usize;
     for file in files {
         let mut file_hits = 0usize;
         for line in file.right_lines.iter().chain(file.left_lines.iter()) {
-            if line.contains(query) {
+            if regex.is_match(line) {
                 file_hits += 1;
             }
         }
@@ -647,17 +650,41 @@ fn highlighted_window_spans(
 /// against the already-sliced visible window text and consumed by
 /// `apply_range_emphasis`, which splits spans of that same text at char
 /// offsets — so no column conversion is needed or wanted here.
-fn match_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
-    if query.is_empty() {
+fn match_ranges(text: &str, matcher: Option<&Regex>) -> Vec<(usize, usize)> {
+    let Some(regex) = matcher else {
         return Vec::new();
-    }
-    let query_len = query.chars().count();
-    text.match_indices(query)
-        .map(|(byte_index, _)| {
-            let start = text[..byte_index].chars().count();
-            (start, start + query_len)
+    };
+    regex
+        .find_iter(text)
+        // Skip empty matches (e.g. `a*` against a gap) — they have no glyphs to
+        // emphasise and would otherwise emit zero-width ranges.
+        .filter(|m| m.end() > m.start())
+        .map(|m| {
+            let start = text[..m.start()].chars().count();
+            let end = text[..m.end()].chars().count();
+            (start, end)
         })
         .collect()
+}
+
+/// Style patch for highlighted search hits. The active `n`/`N` match gets a
+/// stronger treatment — the brand `accent` background (reusing the existing
+/// match foreground for contrast) — so it stands out from the dimmer
+/// `match_bg`/`match_fg` used for every other hit. Bold reinforces the current
+/// match for themes where the two backgrounds read similarly.
+fn search_highlight_patch(is_current_match: bool) -> impl Fn(Style) -> Style {
+    move |style| {
+        if is_current_match {
+            style
+                .bg(ui_theme().accent)
+                .fg(ui_theme().search.match_fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            style
+                .bg(ui_theme().search.match_bg)
+                .fg(ui_theme().search.match_fg)
+        }
+    }
 }
 
 /// Split styled spans at range boundaries and patch the style of in-range
@@ -793,7 +820,10 @@ struct PaneLineInput<'a> {
     horizontal_offset: usize,
     highlight: &'a PaneHighlightSource<'a>,
     focused: bool,
-    search_query: &'a str,
+    search_matcher: Option<&'a Regex>,
+    /// Whether this display row is the active `n`/`N` match — drives the
+    /// stronger "current match" highlight versus the dimmer other-match style.
+    is_current_match: bool,
     emphasis: Option<&'a [(usize, usize)]>,
 }
 
@@ -807,7 +837,8 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
         horizontal_offset,
         highlight,
         focused,
-        search_query,
+        search_matcher,
+        is_current_match,
         emphasis,
     } = *input;
     let line_number_text = match (line_value, line_index) {
@@ -868,12 +899,8 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
     }
     content_spans = apply_range_emphasis(
         content_spans,
-        &match_ranges(&padded_visible_content, search_query),
-        |style| {
-            style
-                .bg(ui_theme().search.match_bg)
-                .fg(ui_theme().search.match_fg)
-        },
+        &match_ranges(&padded_visible_content, search_matcher),
+        search_highlight_patch(is_current_match),
     );
 
     let mut spans = vec![Span::styled(
@@ -1073,7 +1100,8 @@ struct UnifiedLineInput<'a> {
     layout: &'a FrameLayout,
     horizontal_offset: usize,
     focused: bool,
-    search_query: &'a str,
+    search_matcher: Option<&'a Regex>,
+    is_current_match: bool,
     noted: bool,
 }
 
@@ -1086,7 +1114,8 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
         layout,
         horizontal_offset,
         focused,
-        search_query,
+        search_matcher,
+        is_current_match,
         noted,
     } = *input;
     let width = layout.line_number_width;
@@ -1205,12 +1234,8 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
     }
     content_spans = apply_range_emphasis(
         content_spans,
-        &match_ranges(&padded_visible_content, search_query),
-        |style| {
-            style
-                .bg(ui_theme().search.match_bg)
-                .fg(ui_theme().search.match_fg)
-        },
+        &match_ranges(&padded_visible_content, search_matcher),
+        search_highlight_patch(is_current_match),
     );
 
     let marker_style = match highlight_kind {
@@ -1466,7 +1491,10 @@ fn render_body_rows(
     let collapsed_dirs = &app.collapsed_dirs;
     let focused_hunk_lines = app.focused_hunk_lines.as_ref();
     let view_mode = app.prefs.view_mode;
-    let search_query = app.active_search_query();
+    let search_regex = app.active_search_matcher().map(SearchMatcher::regex);
+    // The display-row index of the active n/N match (matches BodyRow::Line
+    // values), so the body loop can render it with the stronger highlight.
+    let current_match_line = app.current_search_match_line();
     let highlight_cache = ctx.highlight_cache;
     let noted_lines = ctx.noted_lines;
 
@@ -1538,6 +1566,7 @@ fn render_body_rows(
         let focused = focused_hunk_lines
             .map(|lines| lines.contains(&line_number))
             .unwrap_or(false);
+        let is_current_match = current_match_line == Some(line_number);
 
         if view_mode == ViewMode::Unified {
             let unified_row = current_file.unified_rows.get(line_number);
@@ -1552,7 +1581,8 @@ fn render_body_rows(
                 layout,
                 horizontal_offset: clamped_pane_offsets.left,
                 focused,
-                search_query,
+                search_matcher: search_regex,
+                is_current_match,
                 noted,
             }));
             body_lines.push(Line::from(row_spans));
@@ -1608,7 +1638,8 @@ fn render_body_rows(
             horizontal_offset: clamped_pane_offsets.left,
             highlight: &left_highlight,
             focused,
-            search_query,
+            search_matcher: search_regex,
+            is_current_match,
             emphasis: left_index
                 .and_then(|index| current_file.left_line_emphasis.get(&index))
                 .map(Vec::as_slice),
@@ -1625,7 +1656,8 @@ fn render_body_rows(
                 horizontal_offset: clamped_pane_offsets.right,
                 highlight: &right_highlight,
                 focused,
-                search_query,
+                search_matcher: search_regex,
+                is_current_match,
                 emphasis: right_index
                     .and_then(|index| current_file.right_line_emphasis.get(&index))
                     .map(Vec::as_slice),
@@ -1845,7 +1877,7 @@ fn render_footer(
     let max_pane_offsets = frame.max_pane_offsets;
     let keybindings = ctx.keybindings;
     let search_status_text = app.search_status_text();
-    let search_query = app.active_search_query();
+    let search_matcher = app.active_search_matcher();
     let log_entries = if app.prefs.show_log {
         Some(app.log_entries())
     } else {
@@ -1899,8 +1931,8 @@ fn render_footer(
     }
     // Cross-file search indicator: "N matches in M files" while a query is
     // applied (input-mode previews already surface through search_status_text).
-    if !search_query.is_empty() {
-        let (matches, file_count) = search_match_summary(files, search_query);
+    if search_matcher.is_some() {
+        let (matches, file_count) = search_match_summary(files, search_matcher);
         if matches > 0 {
             status_parts.push(format!(
                 "{matches} match{} in {file_count} file{}",
@@ -2096,7 +2128,7 @@ mod tests {
         format_pane_line, match_ranges, render_frame, scrollbar_thumb_range, search_match_summary,
         spans_from_styled_ranges, truncate_keep_tail, version_tag,
     };
-    use crate::app::AppState;
+    use crate::app::{AppState, SearchMatcher};
     use crate::config::KeyBindings;
     use crate::git::CommitEntry;
     use crate::highlight::HighlightCache;
@@ -2105,6 +2137,7 @@ mod tests {
         StrategyId, UnifiedRow, UnifiedRowKind, ViewMode,
     };
     use crate::text::display_width;
+    use regex::Regex;
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
 
@@ -2155,8 +2188,12 @@ mod tests {
 
     #[test]
     fn match_ranges_finds_all_occurrences_in_char_coords() {
-        assert_eq!(match_ranges("abcabc", "bc"), vec![(1, 3), (4, 6)]);
-        assert_eq!(match_ranges("abc", ""), Vec::<(usize, usize)>::new());
+        let bc = Regex::new("bc").unwrap();
+        assert_eq!(match_ranges("abcabc", Some(&bc)), vec![(1, 3), (4, 6)]);
+        assert_eq!(match_ranges("abc", None), Vec::<(usize, usize)>::new());
+        // Char (not byte) coordinates: the match after a multi-byte prefix.
+        let star = Regex::new("star").unwrap();
+        assert_eq!(match_ranges("\u{2502} star", Some(&star)), vec![(2, 6)]);
     }
 
     #[test]
@@ -2211,7 +2248,8 @@ mod tests {
                 horizontal_offset: offset,
                 highlight: &highlight,
                 focused: false,
-                search_query: "",
+                search_matcher: None,
+                is_current_match: false,
                 emphasis: None,
             });
             let total: usize = spans.iter().map(|span| display_width(&span.content)).sum();
@@ -2591,11 +2629,12 @@ mod tests {
             snapshot_file("src/c.rs", &["x"], &["has a needle too"], &[0]),
         ];
         // a.rs: right has 2 needle lines + left has 1 = 3; c.rs: 1. b.rs: 0.
-        let (matches, file_count) = search_match_summary(&files, "needle");
+        let matcher = SearchMatcher::compile("needle", false, true).unwrap();
+        let (matches, file_count) = search_match_summary(&files, Some(&matcher));
         assert_eq!(file_count, 2, "two files contain the query");
         assert_eq!(matches, 4, "four matching lines across both files");
-        // Empty query is a no-op.
-        assert_eq!(search_match_summary(&files, ""), (0, 0));
+        // No matcher is a no-op.
+        assert_eq!(search_match_summary(&files, None), (0, 0));
     }
 
     #[test]
