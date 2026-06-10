@@ -9,8 +9,12 @@
 //! (side-by-side or unified, with the tree sidebar), the log panel, and the
 //! footer.
 
+mod theme;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
+
+use theme::ui_theme;
 
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -101,48 +105,6 @@ impl Default for SplitPercent {
     }
 }
 
-/// scry's brand accent (teal): header brandmark + rule, watch indicator,
-/// footer keys. Distinct from the muted blue-grey chrome.
-const COLOR_ACCENT: Color = Color::Rgb(78, 201, 176);
-
-/// Add/delete background tints, resolved once per run for the active theme so
-/// they read correctly on both light and dark terminals (the old constants
-/// were dark-only). Luminance is balanced so + and - read equally bright.
-#[derive(Clone, Copy)]
-struct DiffPalette {
-    del_bg: Color,
-    add_bg: Color,
-    del_bg_focused: Color,
-    add_bg_focused: Color,
-    del_emphasis: Color,
-    add_emphasis: Color,
-}
-
-const DIFF_PALETTE_DARK: DiffPalette = DiffPalette {
-    del_bg: Color::Rgb(58, 33, 38),
-    add_bg: Color::Rgb(30, 48, 36),
-    del_bg_focused: Color::Rgb(84, 42, 48),
-    add_bg_focused: Color::Rgb(42, 68, 50),
-    del_emphasis: Color::Rgb(122, 58, 64),
-    add_emphasis: Color::Rgb(54, 98, 64),
-};
-
-const DIFF_PALETTE_LIGHT: DiffPalette = DiffPalette {
-    del_bg: Color::Rgb(255, 224, 224),
-    add_bg: Color::Rgb(216, 244, 222),
-    del_bg_focused: Color::Rgb(255, 203, 203),
-    add_bg_focused: Color::Rgb(196, 236, 204),
-    del_emphasis: Color::Rgb(250, 176, 176),
-    add_emphasis: Color::Rgb(168, 220, 176),
-};
-
-static DIFF_PALETTE: LazyLock<DiffPalette> = LazyLock::new(|| {
-    if should_prefer_dark_theme() {
-        DIFF_PALETTE_DARK
-    } else {
-        DIFF_PALETTE_LIGHT
-    }
-});
 const DARK_THEME_CANDIDATES: &[&str] = &[
     "base16-ocean.dark",
     "base16-eighties.dark",
@@ -214,7 +176,7 @@ pub(crate) fn set_theme_mode_override(mode: ThemeMode) {
     let _ = THEME_MODE_OVERRIDE.set(mode);
 }
 
-fn should_prefer_dark_theme() -> bool {
+pub(super) fn should_prefer_dark_theme() -> bool {
     if let Some(mode) = THEME_MODE_OVERRIDE.get() {
         match mode {
             ThemeMode::Dark => return true,
@@ -345,7 +307,7 @@ pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'s
         lines.push(Line::styled(
             format!("  {title}"),
             Style::default()
-                .fg(COLOR_TREE_DIRECTORY)
+                .fg(ui_theme().chrome)
                 .add_modifier(Modifier::BOLD),
         ));
         for (key, description) in entries {
@@ -390,7 +352,7 @@ fn commit_overlay_lines(
     lines.push(Line::styled(
         fit_line("  COMMITS  (j/k: move, enter: review, esc: close)", width),
         Style::default()
-            .fg(COLOR_TREE_DIRECTORY)
+            .fg(ui_theme().chrome)
             .add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::from(fit_line("", width)));
@@ -409,7 +371,7 @@ fn commit_overlay_lines(
         };
         let style = if is_selected {
             Style::default()
-                .bg(COLOR_TREE_SELECTED_BG)
+                .bg(ui_theme().selected_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
@@ -435,7 +397,7 @@ pub(crate) fn render_empty_state(
     columns: usize,
     rows: usize,
 ) -> Vec<Line<'static>> {
-    let accent = Style::default().fg(COLOR_ACCENT);
+    let accent = Style::default().fg(ui_theme().accent);
     let dim = dir_style();
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
 
@@ -593,10 +555,6 @@ fn highlighted_window_spans(
     )]
 }
 
-const COLOR_GUTTER: Color = Color::Rgb(108, 114, 130);
-const COLOR_SEARCH_MATCH_BG: Color = Color::Rgb(190, 170, 70);
-const COLOR_SEARCH_MATCH_FG: Color = Color::Rgb(20, 20, 20);
-
 /// Char ranges (start, end exclusive) of every `query` occurrence in `text`.
 /// Deliberately CHAR-indexed, not column-indexed: these ranges are computed
 /// against the already-sliced visible window text and consumed by
@@ -709,7 +667,7 @@ fn emphasis_char_range_in_window(
 /// The muted gray used for all secondary chrome: rules, footer, fold markers,
 /// tree directories, and overlay titles.
 fn dir_style() -> Style {
-    Style::default().fg(COLOR_TREE_DIRECTORY)
+    Style::default().fg(ui_theme().chrome)
 }
 
 /// A full-width horizontal rule in the chrome color.
@@ -719,7 +677,7 @@ fn horizontal_rule(columns: usize) -> Line<'static> {
 
 /// Background tint for a line given its change kind and whether it is focused.
 fn tint_for(kind: LineHighlightKind, focused: bool) -> Option<Color> {
-    let palette = &*DIFF_PALETTE;
+    let palette = &ui_theme().diff;
     match (kind, focused) {
         (LineHighlightKind::Deleted, true) => Some(palette.del_bg_focused),
         (LineHighlightKind::Deleted, false) => Some(palette.del_bg),
@@ -769,7 +727,7 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
     if pane_width <= prefix_width {
         return vec![Span::styled(
             fit_line(&prefix, pane_width),
-            base_style(tint_background).fg(COLOR_GUTTER),
+            base_style(tint_background).fg(ui_theme().gutter),
         )];
     }
 
@@ -789,8 +747,8 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
     );
     if let Some(ranges) = emphasis {
         let emphasis_bg = match line_highlight_kind {
-            LineHighlightKind::Deleted => Some(DIFF_PALETTE.del_emphasis),
-            LineHighlightKind::Added => Some(DIFF_PALETTE.add_emphasis),
+            LineHighlightKind::Deleted => Some(ui_theme().diff.del_emphasis),
+            LineHighlightKind::Added => Some(ui_theme().diff.add_emphasis),
             LineHighlightKind::None => None,
         };
         if let Some(bg) = emphasis_bg {
@@ -817,12 +775,16 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
     content_spans = apply_range_emphasis(
         content_spans,
         &match_ranges(&padded_visible_content, search_query),
-        |style| style.bg(COLOR_SEARCH_MATCH_BG).fg(COLOR_SEARCH_MATCH_FG),
+        |style| {
+            style
+                .bg(ui_theme().search.match_bg)
+                .fg(ui_theme().search.match_fg)
+        },
     );
 
     let mut spans = vec![Span::styled(
         prefix,
-        base_style(tint_background).fg(COLOR_GUTTER),
+        base_style(tint_background).fg(ui_theme().gutter),
     )];
     spans.extend(content_spans);
     spans
@@ -832,7 +794,7 @@ fn format_pane_line_noted(input: &PaneLineInput<'_>, noted: bool) -> Vec<Span<'s
     let mut spans = format_pane_line(input);
     if noted && let Some(prefix) = spans.first_mut() {
         let marked = prefix.content.replace('\u{2502}', "\u{258c}");
-        *prefix = Span::styled(marked, prefix.style.fg(COLOR_STATUS_MODIFIED));
+        *prefix = Span::styled(marked, prefix.style.fg(ui_theme().status.modified));
     }
     spans
 }
@@ -1123,11 +1085,11 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
         UnifiedRowKind::Deleted => row
             .left_index
             .and_then(|index| file.left_line_emphasis.get(&index))
-            .map(|ranges| (ranges, DIFF_PALETTE.del_emphasis)),
+            .map(|ranges| (ranges, ui_theme().diff.del_emphasis)),
         UnifiedRowKind::Added => row
             .right_index
             .and_then(|index| file.right_line_emphasis.get(&index))
-            .map(|ranges| (ranges, DIFF_PALETTE.add_emphasis)),
+            .map(|ranges| (ranges, ui_theme().diff.add_emphasis)),
         UnifiedRowKind::Context | UnifiedRowKind::Changed => None,
     });
     if let Some((ranges, bg)) = emphasis {
@@ -1150,22 +1112,26 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
     content_spans = apply_range_emphasis(
         content_spans,
         &match_ranges(&padded_visible_content, search_query),
-        |style| style.bg(COLOR_SEARCH_MATCH_BG).fg(COLOR_SEARCH_MATCH_FG),
+        |style| {
+            style
+                .bg(ui_theme().search.match_bg)
+                .fg(ui_theme().search.match_fg)
+        },
     );
 
     let marker_style = match highlight_kind {
-        LineHighlightKind::Deleted => base_style(tint_background).fg(COLOR_STATUS_DELETED),
-        LineHighlightKind::Added => base_style(tint_background).fg(COLOR_STATUS_ADDED),
+        LineHighlightKind::Deleted => base_style(tint_background).fg(ui_theme().status.deleted),
+        LineHighlightKind::Added => base_style(tint_background).fg(ui_theme().status.added),
         LineHighlightKind::None => base_style(tint_background),
     };
     let (numbers, gutter_style) = if noted {
         // Noted line: amber gutter bar replaces the separator.
         (
             numbers.replace('\u{2502}', "\u{258c}"),
-            base_style(tint_background).fg(COLOR_STATUS_MODIFIED),
+            base_style(tint_background).fg(ui_theme().status.modified),
         )
     } else {
-        (numbers, base_style(tint_background).fg(COLOR_GUTTER))
+        (numbers, base_style(tint_background).fg(ui_theme().gutter))
     };
     let mut spans = vec![
         Span::styled(numbers, gutter_style),
@@ -1202,10 +1168,6 @@ pub(crate) fn get_pane_for_column(column: usize, layout: &FrameLayout) -> Option
     None
 }
 
-const COLOR_TREE_SELECTED_BG: Color = Color::Rgb(40, 44, 56);
-const COLOR_TREE_DIRECTORY: Color = Color::Rgb(130, 138, 156);
-const COLOR_TREE_REVIEWED: Color = Color::Rgb(120, 180, 120);
-
 /// Left-truncate to at most `width` display columns keeping the tail, so
 /// deep paths stay recognizable. The result can be one column short of
 /// `width` when a wide character would straddle the ellipsis boundary.
@@ -1232,17 +1194,13 @@ fn truncate_keep_tail(value: &str, width: usize) -> String {
     format!("\u{2026}{tail}")
 }
 
-const COLOR_STATUS_MODIFIED: Color = Color::Rgb(212, 184, 92);
-const COLOR_STATUS_ADDED: Color = Color::Rgb(120, 180, 120);
-const COLOR_STATUS_DELETED: Color = Color::Rgb(204, 110, 110);
-const COLOR_STATUS_RENAMED: Color = Color::Rgb(110, 150, 210);
-
 fn status_color(status: char) -> Color {
+    let status_colors = ui_theme().status;
     match status {
-        'A' => COLOR_STATUS_ADDED,
-        'D' => COLOR_STATUS_DELETED,
-        'R' | 'C' => COLOR_STATUS_RENAMED,
-        _ => COLOR_STATUS_MODIFIED,
+        'A' => status_colors.added,
+        'D' => status_colors.deleted,
+        'R' | 'C' => status_colors.renamed,
+        _ => status_colors.modified,
     }
 }
 
@@ -1302,7 +1260,7 @@ fn format_tree_cell(input: &TreeCellInput<'_>) -> Vec<Span<'static>> {
             let name = file_name(&file.descriptor.display_path);
 
             let row_bg = if *file_index == selected_file_index {
-                Some(COLOR_TREE_SELECTED_BG)
+                Some(ui_theme().selected_bg)
             } else {
                 None
             };
@@ -1317,13 +1275,13 @@ fn format_tree_cell(input: &TreeCellInput<'_>) -> Vec<Span<'static>> {
             let (tail_text, tail_style) = if reviewed {
                 (
                     "\u{2713} ".to_string(),
-                    style_with_bg(Style::default().fg(COLOR_TREE_REVIEWED)),
+                    style_with_bg(Style::default().fg(ui_theme().reviewed)),
                 )
             } else if changed_since {
                 // Reviewed before, edited since — needs another look.
                 (
                     format!("\u{0394} +{added} -{deleted} "),
-                    style_with_bg(Style::default().fg(COLOR_STATUS_MODIFIED)),
+                    style_with_bg(Style::default().fg(ui_theme().status.modified)),
                 )
             } else {
                 (format!("+{added} -{deleted} "), style_with_bg(dir_style()))
@@ -1604,7 +1562,7 @@ fn render_header(
     let current_file_reviewed = app.is_current_file_reviewed();
     let changed_since_review = app.changed_since_review_flags();
 
-    let accent = Style::default().fg(COLOR_ACCENT);
+    let accent = Style::default().fg(ui_theme().accent);
     let dim = dir_style();
     let bold = Style::default().add_modifier(Modifier::BOLD);
 
@@ -1628,15 +1586,15 @@ fn render_header(
         )
     };
     let (reviewed_glyph, reviewed_color) = if current_file_reviewed {
-        ("\u{25cf}", COLOR_TREE_REVIEWED) // ●
+        ("\u{25cf}", ui_theme().reviewed) // ●
     } else if changed_since_review
         .get(file_index)
         .copied()
         .unwrap_or(false)
     {
-        ("\u{25c6}", COLOR_STATUS_MODIFIED) // ◆
+        ("\u{25c6}", ui_theme().status.modified) // ◆
     } else {
-        ("\u{25cb}", COLOR_TREE_DIRECTORY) // ○
+        ("\u{25cb}", ui_theme().chrome) // ○
     };
     let counter = format!("  {}/{}", file_index + 1, files.len());
 
@@ -1729,16 +1687,16 @@ fn render_header(
             Span::styled(format!("{}{scope}", comparison.summary), accent),
             Span::styled(
                 format!("  +{total_added}"),
-                Style::default().fg(COLOR_STATUS_ADDED),
+                Style::default().fg(ui_theme().status.added),
             ),
             Span::styled(
                 format!(" -{total_deleted}"),
-                Style::default().fg(COLOR_STATUS_DELETED),
+                Style::default().fg(ui_theme().status.deleted),
             ),
             Span::styled(
                 reviewed_seg,
                 if reviewed_all {
-                    Style::default().fg(COLOR_TREE_REVIEWED)
+                    Style::default().fg(ui_theme().reviewed)
                 } else {
                     dim
                 },
