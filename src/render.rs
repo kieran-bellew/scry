@@ -1,0 +1,2307 @@
+//! Frame rendering and layout math.
+//!
+//! Renders a ratatui frame from a borrowed [`crate::app::AppState`], the active
+//! file views, and a [`RenderCtx`] holding the session-owned inputs that don't
+//! live in `AppState`. Computes the [`FrameLayout`], resolves syntax spans
+//! through the highlight cache over the visible column window, and draws — via
+//! `render_header` / `render_body_rows` / `render_footer` plus the help and
+//! commit overlays — the header (hunk counter, scope/changed flags), the body
+//! (side-by-side or unified, with the tree sidebar), the log panel, and the
+//! footer.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use ratatui::{
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+use std::sync::{LazyLock, OnceLock};
+use syntect::highlighting::{Theme, ThemeSet};
+
+use crate::{
+    app::{AppState, CommitListItem},
+    config::{Action, KeyBindings},
+    fold::{BodyRow, build_hunk_start_lines, raw_line_at},
+    highlight::{HighlightCache, Side, StyledRanges},
+    model::{
+        DiffFileView, LineHighlightKind, LineNumber, PaneOffsets, PaneSide, ResolvedComparison,
+        ThemeMode, UnifiedRow, UnifiedRowKind, ViewMode,
+    },
+    text::{
+        char_display_width, char_range_to_column_range, column_range_to_char_range, display_width,
+        fit_line, normalize_content, pad_to_width, slice_columns,
+    },
+    tree::{
+        TreeRow, build_tree_rows_collapsed, file_name, tree_row_for_file, tree_scroll_for_selection,
+    },
+};
+
+const HEADER_LINE_COUNT: usize = 2;
+const FOOTER_LINE_COUNT: usize = 2;
+const FRAME_DIVIDER_LINE_COUNT: usize = 2;
+const MIN_BODY_LINE_COUNT: usize = 3;
+const PANE_SEPARATOR: &str = " | ";
+const TREE_SEPARATOR: &str = "│";
+const TREE_MIN_COLUMNS: usize = 80;
+pub(crate) const TREE_WIDTH_DEFAULT: usize = 30;
+pub(crate) const TREE_WIDTH_MIN: usize = 16;
+pub(crate) const TREE_WIDTH_MAX: usize = 60;
+pub(crate) const SPLIT_PERCENT_DEFAULT: usize = 50;
+pub(crate) const SPLIT_PERCENT_MIN: usize = 20;
+pub(crate) const SPLIT_PERCENT_MAX: usize = 80;
+
+/// File-tree sidebar width, clamped to `[TREE_WIDTH_MIN, TREE_WIDTH_MAX]` on
+/// construction so a stored width is in range by type, not by re-clamping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TreeWidth(usize);
+
+impl TreeWidth {
+    pub(crate) fn new(value: usize) -> Self {
+        Self(value.clamp(TREE_WIDTH_MIN, TREE_WIDTH_MAX))
+    }
+
+    pub(crate) fn get(self) -> usize {
+        self.0
+    }
+
+    pub(crate) fn adjusted(self, delta: isize) -> Self {
+        Self::new((self.0 as isize + delta).max(0) as usize)
+    }
+}
+
+impl Default for TreeWidth {
+    fn default() -> Self {
+        Self(TREE_WIDTH_DEFAULT)
+    }
+}
+
+/// Side-by-side split percentage, clamped to `[SPLIT_PERCENT_MIN,
+/// SPLIT_PERCENT_MAX]` on construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SplitPercent(usize);
+
+impl SplitPercent {
+    pub(crate) fn new(value: usize) -> Self {
+        Self(value.clamp(SPLIT_PERCENT_MIN, SPLIT_PERCENT_MAX))
+    }
+
+    pub(crate) fn get(self) -> usize {
+        self.0
+    }
+
+    pub(crate) fn adjusted(self, delta: isize) -> Self {
+        Self::new((self.0 as isize + delta).max(0) as usize)
+    }
+}
+
+impl Default for SplitPercent {
+    fn default() -> Self {
+        Self(SPLIT_PERCENT_DEFAULT)
+    }
+}
+
+const COLOR_BG_DELETED: Color = Color::Rgb(48, 24, 24);
+const COLOR_BG_ADDED: Color = Color::Rgb(22, 34, 24);
+const COLOR_BG_DELETED_FOCUSED: Color = Color::Rgb(72, 32, 32);
+const COLOR_BG_ADDED_FOCUSED: Color = Color::Rgb(32, 52, 32);
+const DARK_THEME_CANDIDATES: &[&str] = &[
+    "base16-ocean.dark",
+    "base16-eighties.dark",
+    "base16-mocha.dark",
+    "Solarized (dark)",
+];
+const LIGHT_THEME_CANDIDATES: &[&str] =
+    &["InspiredGitHub", "Solarized (light)", "base16-ocean.light"];
+
+static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+static THEME_MODE_OVERRIDE: OnceLock<ThemeMode> = OnceLock::new();
+pub(crate) static THEME: LazyLock<Theme> = LazyLock::new(|| {
+    let prefer_dark_theme = should_prefer_dark_theme();
+    let candidates = if prefer_dark_theme {
+        DARK_THEME_CANDIDATES
+    } else {
+        LIGHT_THEME_CANDIDATES
+    };
+
+    candidates
+        .iter()
+        .find_map(|name| THEME_SET.themes.get(*name).cloned())
+        .or_else(|| {
+            if prefer_dark_theme {
+                LIGHT_THEME_CANDIDATES
+                    .iter()
+                    .find_map(|name| THEME_SET.themes.get(*name).cloned())
+            } else {
+                DARK_THEME_CANDIDATES
+                    .iter()
+                    .find_map(|name| THEME_SET.themes.get(*name).cloned())
+            }
+        })
+        .or_else(|| THEME_SET.themes.values().next().cloned())
+        .expect("syntect should always provide at least one default theme")
+});
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameLayout {
+    pub(crate) columns: usize,
+    pub(crate) tree_width: usize,
+    pub(crate) body_line_count: usize,
+    pub(crate) separator: &'static str,
+    pub(crate) left_pane_width: usize,
+    pub(crate) right_pane_width: usize,
+    pub(crate) left_content_width: usize,
+    pub(crate) right_content_width: usize,
+    pub(crate) line_number_width: usize,
+    pub(crate) body_start_row: usize,
+    pub(crate) body_end_row: usize,
+    pub(crate) left_pane_start_column: usize,
+    pub(crate) left_pane_end_column: usize,
+    pub(crate) right_pane_start_column: usize,
+    pub(crate) right_pane_end_column: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RenderFrameOutput {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) max_scroll: usize,
+    pub(crate) clamped_pane_offsets: PaneOffsets,
+}
+
+fn parse_terminal_palette_index(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok()
+}
+
+pub(crate) fn set_theme_mode_override(mode: ThemeMode) {
+    let _ = THEME_MODE_OVERRIDE.set(mode);
+}
+
+fn should_prefer_dark_theme() -> bool {
+    if let Some(mode) = THEME_MODE_OVERRIDE.get() {
+        match mode {
+            ThemeMode::Dark => return true,
+            ThemeMode::Light => return false,
+            ThemeMode::Auto => {}
+        }
+    }
+
+    if let Ok(value) = std::env::var("SCRY_THEME") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dark" => return true,
+            "light" => return false,
+            _ => {}
+        }
+    }
+
+    if let Ok(value) = std::env::var("COLORFGBG") {
+        let background_index = value
+            .split([';', ':'])
+            .next_back()
+            .and_then(parse_terminal_palette_index);
+
+        if let Some(index) = background_index {
+            return index <= 6;
+        }
+    }
+
+    true
+}
+
+fn action_pair_label(keybindings: &KeyBindings, left: Action, right: Action) -> String {
+    format!(
+        "{}/{}",
+        keybindings.primary_label_for_action(left),
+        keybindings.primary_label_for_action(right)
+    )
+}
+
+fn key_legend(keybindings: &KeyBindings) -> String {
+    format!(
+        "{}: file  {}: hunk  {}: reviewed  {}: open  {}: help  {}: quit",
+        action_pair_label(keybindings, Action::PreviousFile, Action::NextFile),
+        action_pair_label(keybindings, Action::NextHunk, Action::PreviousHunk),
+        keybindings.primary_label_for_action(Action::ToggleReviewed),
+        keybindings.primary_label_for_action(Action::OpenEditor),
+        keybindings.primary_label_for_action(Action::Help),
+        keybindings.primary_label_for_action(Action::Quit),
+    )
+}
+
+/// Grouped keymap for the help overlay, rendered in place of the diff body.
+fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'static>> {
+    let label = |action: Action| keybindings.primary_label_for_action(action);
+    let pair = |left: Action, right: Action| action_pair_label(keybindings, left, right);
+
+    let groups: Vec<(&str, Vec<(String, &str)>)> = vec![
+        (
+            "NAVIGATE",
+            vec![
+                (
+                    pair(Action::PreviousFile, Action::NextFile),
+                    "previous / next file",
+                ),
+                (
+                    pair(Action::ScrollDown, Action::ScrollUp),
+                    "scroll down / up",
+                ),
+                (pair(Action::PageUp, Action::PageDown), "page up / down"),
+                (pair(Action::Top, Action::Bottom), "top / bottom of file"),
+                (
+                    pair(Action::NextHunk, Action::PreviousHunk),
+                    "next / previous hunk",
+                ),
+                (label(Action::GotoFile), "fuzzy go-to-file"),
+                (
+                    label(Action::BrowseCommits),
+                    "browse commits in the comparison range",
+                ),
+            ],
+        ),
+        (
+            "SEARCH",
+            vec![
+                (label(Action::Search), "search in diff"),
+                (
+                    pair(Action::NextMatch, Action::PreviousMatch),
+                    "next / previous match",
+                ),
+            ],
+        ),
+        (
+            "REVIEW",
+            vec![
+                (
+                    label(Action::ToggleReviewed),
+                    "toggle reviewed (advances to next unreviewed)",
+                ),
+                (
+                    label(Action::OpenEditor),
+                    "open file in editor at visible line",
+                ),
+                (label(Action::CopyPath), "copy file path"),
+                (label(Action::Refresh), "refresh the diff"),
+            ],
+        ),
+        (
+            "VIEW",
+            vec![
+                (label(Action::ToggleView), "side-by-side / unified"),
+                (label(Action::ToggleTree), "file tree sidebar"),
+                (label(Action::ToggleFolds), "fold unchanged regions"),
+                (label(Action::ExpandFold), "expand first visible fold"),
+                (label(Action::ToggleLog), "event log panel"),
+                (pair(Action::TreeNarrower, Action::TreeWider), "tree width"),
+                (pair(Action::SplitLeft, Action::SplitRight), "pane split"),
+                (label(Action::Help), "close this help"),
+                (label(Action::Quit), "quit"),
+            ],
+        ),
+    ];
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(""));
+    for (title, entries) in groups {
+        lines.push(Line::styled(
+            format!("  {title}"),
+            Style::default()
+                .fg(COLOR_TREE_DIRECTORY)
+                .add_modifier(Modifier::BOLD),
+        ));
+        for (key, description) in entries {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("    {key:>9}  "),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(description.to_string()),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            // Pad to full width so the overlay fully covers the diff.
+            let text_width: usize = line
+                .spans
+                .iter()
+                .map(|span| display_width(&span.content))
+                .sum();
+            let mut spans = line.spans;
+            if text_width < width {
+                spans.push(Span::raw(" ".repeat(width - text_width)));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// Full-body overlay listing the commits of the comparison range, newest
+/// first, with a selection highlight. Returns exactly `body_line_count` lines.
+fn commit_overlay_lines(
+    items: &[CommitListItem],
+    selected: usize,
+    width: usize,
+    body_line_count: usize,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_line_count);
+    lines.push(Line::from(fit_line("", width)));
+    lines.push(Line::styled(
+        fit_line(
+            "  COMMITS IN RANGE  (j/k: move, enter: apply, esc: close)",
+            width,
+        ),
+        Style::default()
+            .fg(COLOR_TREE_DIRECTORY)
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(fit_line("", width)));
+
+    let visible_rows = body_line_count.saturating_sub(3).max(1);
+    let scroll = tree_scroll_for_selection(selected, items.len(), visible_rows);
+    for (index, item) in items.iter().enumerate().skip(scroll).take(visible_rows) {
+        let is_selected = index == selected;
+        let marker = if is_selected { "\u{25b8} " } else { "  " };
+        let text = match item {
+            CommitListItem::Original { label } => format!("  {marker}{label}"),
+            CommitListItem::Commit(entry) => format!(
+                "  {marker}{}  {}  ({})",
+                entry.short_sha, entry.subject, entry.relative_time
+            ),
+        };
+        let style = if is_selected {
+            Style::default()
+                .bg(COLOR_TREE_SELECTED_BG)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(fit_line(&text, width), style));
+    }
+
+    while lines.len() < body_line_count {
+        lines.push(Line::from(fit_line("", width)));
+    }
+    lines.truncate(body_line_count);
+    lines
+}
+
+fn base_style(tint_background: Option<Color>) -> Style {
+    let mut style = Style::default();
+    if let Some(color) = tint_background {
+        style = style.bg(color);
+    }
+    style
+}
+
+/// Where a pane's lines come from for highlight-cache lookups: the cache plus
+/// the (file, side) identity and the side's full line list and language.
+pub(crate) struct PaneHighlightSource<'a> {
+    cache: &'a RefCell<HighlightCache>,
+    file_index: usize,
+    side: Side,
+    language: Option<&'a str>,
+    lines: &'a [String],
+}
+
+/// Slice cached styled ranges (char coords over the full normalized line) to
+/// the visible window `horizontal_offset..+content_width`, then pad to width.
+/// The concatenated span text is exactly `pad_to_width(slice_chars(...))`, so
+/// downstream emphasis/search coords stay valid.
+fn spans_from_styled_ranges(
+    full_text: &str,
+    styled: &StyledRanges,
+    horizontal_offset: usize,
+    content_width: usize,
+    tint_background: Option<Color>,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = full_text.chars().collect();
+    // The offset and width are display COLUMNS (wide chars span two);
+    // convert the column window to a char window before slicing the cached
+    // char-ranged styles. A wide char straddling the boundary is excluded
+    // and covered by the trailing column padding.
+    let (window_start, window_end) = column_range_to_char_range(
+        full_text,
+        horizontal_offset,
+        horizontal_offset + content_width,
+    );
+    let window_start = window_start.min(chars.len());
+    let window_end = window_end.min(chars.len()).max(window_start);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor = window_start;
+    for (style, range) in styled {
+        if range.end <= window_start {
+            continue;
+        }
+        if range.start >= window_end {
+            break;
+        }
+        let start = range.start.max(window_start);
+        let end = range.end.min(window_end);
+        if start > cursor {
+            // Defensive: cover any gap between ranges with the base style.
+            spans.push(Span::styled(
+                chars[cursor..start].iter().collect::<String>(),
+                base_style(tint_background),
+            ));
+        }
+        let mut span_style = *style;
+        if let Some(color) = tint_background {
+            span_style = span_style.bg(color);
+        }
+        spans.push(Span::styled(
+            chars[start..end].iter().collect::<String>(),
+            span_style,
+        ));
+        cursor = end;
+    }
+    if cursor < window_end {
+        spans.push(Span::styled(
+            chars[cursor..window_end].iter().collect::<String>(),
+            base_style(tint_background),
+        ));
+    }
+
+    let visible_text: String = chars[window_start..window_end].iter().collect();
+    let visible_len = display_width(&visible_text);
+    if visible_len < content_width {
+        spans.push(Span::styled(
+            " ".repeat(content_width - visible_len),
+            base_style(tint_background),
+        ));
+    }
+    spans
+}
+
+/// Content spans for the visible window of one line: styled ranges from the
+/// highlight cache when available, otherwise a single base-styled span.
+fn highlighted_window_spans(
+    highlight: &PaneHighlightSource<'_>,
+    line_index: Option<usize>,
+    full_text: &str,
+    padded_visible_content: &str,
+    horizontal_offset: usize,
+    content_width: usize,
+    tint_background: Option<Color>,
+) -> Vec<Span<'static>> {
+    if let Some(index) = line_index {
+        let mut cache = highlight.cache.borrow_mut();
+        if let Some(styled) = cache.styled_line(
+            highlight.file_index,
+            highlight.side,
+            highlight.language,
+            highlight.lines,
+            index,
+        ) {
+            return spans_from_styled_ranges(
+                full_text,
+                styled,
+                horizontal_offset,
+                content_width,
+                tint_background,
+            );
+        }
+    }
+    vec![Span::styled(
+        padded_visible_content.to_string(),
+        base_style(tint_background),
+    )]
+}
+
+const COLOR_BG_DELETED_EMPHASIS: Color = Color::Rgb(110, 42, 42);
+const COLOR_BG_ADDED_EMPHASIS: Color = Color::Rgb(44, 88, 44);
+const COLOR_GUTTER: Color = Color::Rgb(108, 114, 130);
+const COLOR_SEARCH_MATCH_BG: Color = Color::Rgb(190, 170, 70);
+const COLOR_SEARCH_MATCH_FG: Color = Color::Rgb(20, 20, 20);
+
+/// Char ranges (start, end exclusive) of every `query` occurrence in `text`.
+/// Deliberately CHAR-indexed, not column-indexed: these ranges are computed
+/// against the already-sliced visible window text and consumed by
+/// `apply_range_emphasis`, which splits spans of that same text at char
+/// offsets — so no column conversion is needed or wanted here.
+fn match_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query_len = query.chars().count();
+    text.match_indices(query)
+        .map(|(byte_index, _)| {
+            let start = text[..byte_index].chars().count();
+            (start, start + query_len)
+        })
+        .collect()
+}
+
+/// Split styled spans at range boundaries and patch the style of in-range
+/// segments. Ranges are char offsets over the concatenated span text.
+fn apply_range_emphasis(
+    spans: Vec<Span<'static>>,
+    ranges: &[(usize, usize)],
+    patch: impl Fn(Style) -> Style,
+) -> Vec<Span<'static>> {
+    if ranges.is_empty() {
+        return spans;
+    }
+
+    let mut result = Vec::with_capacity(spans.len() + ranges.len() * 2);
+    let mut offset = 0usize;
+
+    for span in spans {
+        let chars: Vec<char> = span.content.chars().collect();
+        let span_len = chars.len();
+        let span_start = offset;
+        let span_end = offset + span_len;
+        offset = span_end;
+
+        // Boundaries inside this span from all overlapping ranges.
+        let mut cuts: Vec<usize> = vec![0, span_len];
+        for (start, end) in ranges {
+            if *start > span_start && *start < span_end {
+                cuts.push(start - span_start);
+            }
+            if *end > span_start && *end < span_end {
+                cuts.push(end - span_start);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+
+        for window in cuts.windows(2) {
+            let (from, to) = (window[0], window[1]);
+            if from == to {
+                continue;
+            }
+            let absolute_start = span_start + from;
+            let in_range = ranges
+                .iter()
+                .any(|(start, end)| absolute_start >= *start && absolute_start < *end);
+            let text: String = chars[from..to].iter().collect();
+            let style = if in_range {
+                patch(span.style)
+            } else {
+                span.style
+            };
+            result.push(Span::styled(text, style));
+        }
+    }
+
+    result
+}
+
+/// Translate a line-emphasis range into a char range over the visible
+/// sliced window.
+///
+/// Coordinate systems, made explicit because they no longer coincide once
+/// wide (2-column) characters are involved:
+/// - Emphasis ranges arrive as CHAR offsets on the full normalized line
+///   (compute_line_emphasis works char-by-char).
+/// - `horizontal_offset` and the window produced by `slice_columns` are
+///   COLUMN-based.
+/// - `apply_range_emphasis` splits spans at CHAR offsets of the window text.
+///
+/// So: char range on the full line → column range on the full line → shift
+/// into the window in column space → back to a char range over the window
+/// text. Returns None when nothing of the range is visible.
+fn emphasis_char_range_in_window(
+    content_text: &str,
+    emphasis: (usize, usize),
+    horizontal_offset: usize,
+    content_width: usize,
+    window_text: &str,
+) -> Option<(usize, usize)> {
+    let (start_col, end_col) = char_range_to_column_range(content_text, emphasis.0, emphasis.1);
+    if end_col <= horizontal_offset {
+        return None;
+    }
+    let visible_start_col = start_col.saturating_sub(horizontal_offset);
+    let visible_end_col = (end_col - horizontal_offset).min(content_width);
+    if visible_end_col <= visible_start_col {
+        return None;
+    }
+    let (start_char, end_char) =
+        column_range_to_char_range(window_text, visible_start_col, visible_end_col);
+    (end_char > start_char).then_some((start_char, end_char))
+}
+
+/// The muted gray used for all secondary chrome: rules, footer, fold markers,
+/// tree directories, and overlay titles.
+fn dir_style() -> Style {
+    Style::default().fg(COLOR_TREE_DIRECTORY)
+}
+
+/// A full-width horizontal rule in the chrome color.
+fn horizontal_rule(columns: usize) -> Line<'static> {
+    Line::styled("\u{2500}".repeat(columns.max(1)), dir_style())
+}
+
+/// Background tint for a line given its change kind and whether it is focused.
+fn tint_for(kind: LineHighlightKind, focused: bool) -> Option<Color> {
+    match (kind, focused) {
+        (LineHighlightKind::Deleted, true) => Some(COLOR_BG_DELETED_FOCUSED),
+        (LineHighlightKind::Deleted, false) => Some(COLOR_BG_DELETED),
+        (LineHighlightKind::Added, true) => Some(COLOR_BG_ADDED_FOCUSED),
+        (LineHighlightKind::Added, false) => Some(COLOR_BG_ADDED),
+        (LineHighlightKind::None, _) => None,
+    }
+}
+
+/// Inputs for rendering one pane line (the left or right column of one display
+/// row). Bundled so the formatters take one argument instead of ten.
+#[derive(Clone, Copy)]
+struct PaneLineInput<'a> {
+    line_value: Option<&'a str>,
+    line_index: Option<usize>,
+    pane_width: usize,
+    line_number_width: usize,
+    highlight_kind: LineHighlightKind,
+    horizontal_offset: usize,
+    highlight: &'a PaneHighlightSource<'a>,
+    focused: bool,
+    search_query: &'a str,
+    emphasis: Option<&'a [(usize, usize)]>,
+}
+
+fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
+    let PaneLineInput {
+        line_value,
+        line_index,
+        pane_width,
+        line_number_width,
+        highlight_kind: line_highlight_kind,
+        horizontal_offset,
+        highlight,
+        focused,
+        search_query,
+        emphasis,
+    } = *input;
+    let line_number_text = match (line_value, line_index) {
+        (Some(_), Some(index)) => format!("{:>width$}", index + 1, width = line_number_width),
+        _ => " ".repeat(line_number_width),
+    };
+    let prefix = format!("{line_number_text}\u{2502} ");
+    let prefix_width = display_width(&prefix);
+    let tint_background = tint_for(line_highlight_kind, focused);
+
+    if pane_width <= prefix_width {
+        return vec![Span::styled(
+            fit_line(&prefix, pane_width),
+            base_style(tint_background).fg(COLOR_GUTTER),
+        )];
+    }
+
+    let content_width = pane_width - prefix_width;
+    let content_text = line_value.map(normalize_content).unwrap_or_default();
+    let visible_content = slice_columns(&content_text, horizontal_offset, content_width);
+    let padded_visible_content = pad_to_width(visible_content, content_width);
+
+    let mut content_spans = highlighted_window_spans(
+        highlight,
+        line_value.and(line_index),
+        &content_text,
+        &padded_visible_content,
+        horizontal_offset,
+        content_width,
+        tint_background,
+    );
+    if let Some(ranges) = emphasis {
+        let emphasis_bg = match line_highlight_kind {
+            LineHighlightKind::Deleted => Some(COLOR_BG_DELETED_EMPHASIS),
+            LineHighlightKind::Added => Some(COLOR_BG_ADDED_EMPHASIS),
+            LineHighlightKind::None => None,
+        };
+        if let Some(bg) = emphasis_bg {
+            // Emphasis coords are char offsets on the full normalized line;
+            // map each range through the (column-based) window into char
+            // offsets over the sliced window text, then emphasize all ranges.
+            let visible: Vec<(usize, usize)> = ranges
+                .iter()
+                .filter_map(|range| {
+                    emphasis_char_range_in_window(
+                        &content_text,
+                        *range,
+                        horizontal_offset,
+                        content_width,
+                        &padded_visible_content,
+                    )
+                })
+                .collect();
+            if !visible.is_empty() {
+                content_spans = apply_range_emphasis(content_spans, &visible, |style| style.bg(bg));
+            }
+        }
+    }
+    content_spans = apply_range_emphasis(
+        content_spans,
+        &match_ranges(&padded_visible_content, search_query),
+        |style| style.bg(COLOR_SEARCH_MATCH_BG).fg(COLOR_SEARCH_MATCH_FG),
+    );
+
+    let mut spans = vec![Span::styled(
+        prefix,
+        base_style(tint_background).fg(COLOR_GUTTER),
+    )];
+    spans.extend(content_spans);
+    spans
+}
+
+fn format_pane_line_noted(input: &PaneLineInput<'_>, noted: bool) -> Vec<Span<'static>> {
+    let mut spans = format_pane_line(input);
+    if noted && let Some(prefix) = spans.first_mut() {
+        let marked = prefix.content.replace('\u{2502}', "\u{258c}");
+        *prefix = Span::styled(marked, prefix.style.fg(COLOR_STATUS_MODIFIED));
+    }
+    spans
+}
+
+fn short_commit(commit: &str) -> String {
+    commit.chars().take(8).collect()
+}
+
+pub(crate) fn get_body_line_count(rows: usize) -> usize {
+    rows.saturating_sub(HEADER_LINE_COUNT + FOOTER_LINE_COUNT + FRAME_DIVIDER_LINE_COUNT)
+        .max(MIN_BODY_LINE_COUNT)
+}
+
+pub(crate) fn create_frame_layout(
+    columns: u16,
+    rows: u16,
+    max_lines: usize,
+    split_percent: usize,
+) -> FrameLayout {
+    let columns = columns as usize;
+    let rows = rows as usize;
+    let body_line_count = get_body_line_count(rows);
+    let available_pane_width = columns.saturating_sub(PANE_SEPARATOR.len()).max(2);
+    let split_percent = split_percent.clamp(SPLIT_PERCENT_MIN, SPLIT_PERCENT_MAX);
+    let left_pane_width = (available_pane_width * split_percent / 100).max(1);
+    let right_pane_width = available_pane_width.saturating_sub(left_pane_width).max(1);
+    let line_number_width = max_lines.to_string().len().max(3);
+    let left_content_width = left_pane_width.saturating_sub(line_number_width + 1);
+    let right_content_width = right_pane_width.saturating_sub(line_number_width + 1);
+    let body_start_row = HEADER_LINE_COUNT + 1;
+    let body_end_row = body_start_row + body_line_count.saturating_sub(1);
+    let left_pane_start_column = 0;
+    let left_pane_end_column = left_pane_width.saturating_sub(1);
+    let right_pane_start_column = left_pane_width + PANE_SEPARATOR.len();
+    let right_pane_end_column = right_pane_start_column + right_pane_width.saturating_sub(1);
+
+    FrameLayout {
+        columns,
+        tree_width: 0,
+        body_line_count,
+        separator: PANE_SEPARATOR,
+        left_pane_width,
+        right_pane_width,
+        left_content_width,
+        right_content_width,
+        line_number_width,
+        body_start_row,
+        body_end_row,
+        left_pane_start_column,
+        left_pane_end_column,
+        right_pane_start_column,
+        right_pane_end_column,
+    }
+}
+
+/// Number of scrollable body lines for a file in the given view mode.
+pub(crate) fn get_visible_line_count(file: &DiffFileView, view_mode: ViewMode) -> usize {
+    file.rows_for_mode(view_mode).len()
+}
+
+/// Text displayed for a unified row: deletions read from the base file,
+/// additions and context from the head file.
+pub(crate) fn unified_row_text<'a>(file: &'a DiffFileView, row: &UnifiedRow) -> Option<&'a str> {
+    match row.kind {
+        UnifiedRowKind::Deleted => row
+            .left_index
+            .and_then(|index| file.left_lines.get(index))
+            .map(String::as_str),
+        UnifiedRowKind::Added | UnifiedRowKind::Context | UnifiedRowKind::Changed => row
+            .right_index
+            .and_then(|index| file.right_lines.get(index))
+            .map(String::as_str),
+    }
+}
+
+pub(crate) fn create_layout_for_mode(
+    view_mode: ViewMode,
+    columns: u16,
+    rows: u16,
+    max_lines: usize,
+    show_file_tree: bool,
+    tree_width: usize,
+    split_percent: usize,
+) -> FrameLayout {
+    // The tree is auto-hidden on narrow terminals where stealing columns
+    // would make the diff unreadable.
+    let tree_width = if show_file_tree && (columns as usize) >= TREE_MIN_COLUMNS {
+        tree_width.clamp(TREE_WIDTH_MIN, TREE_WIDTH_MAX)
+    } else {
+        0
+    };
+    let tree_offset = if tree_width > 0 {
+        tree_width + display_width(TREE_SEPARATOR)
+    } else {
+        0
+    };
+    let body_columns = (columns as usize).saturating_sub(tree_offset) as u16;
+
+    let mut layout = match view_mode {
+        ViewMode::SideBySide => create_frame_layout(body_columns, rows, max_lines, split_percent),
+        ViewMode::Unified => create_unified_frame_layout(body_columns, rows, max_lines),
+    };
+
+    layout.tree_width = tree_width;
+    layout.columns = columns as usize;
+    layout.left_pane_start_column += tree_offset;
+    layout.left_pane_end_column += tree_offset;
+    layout.right_pane_start_column += tree_offset;
+    layout.right_pane_end_column += tree_offset;
+    layout
+}
+
+pub(crate) fn create_unified_frame_layout(
+    columns: u16,
+    rows: u16,
+    max_lines: usize,
+) -> FrameLayout {
+    let columns = (columns as usize).max(2);
+    let rows = rows as usize;
+    let body_line_count = get_body_line_count(rows);
+    let line_number_width = max_lines.to_string().len().max(3);
+    // Prefix: old number, space, new number, space, change marker, space.
+    let prefix_width = line_number_width * 2 + 3;
+    let body_start_row = HEADER_LINE_COUNT + 1;
+
+    FrameLayout {
+        columns,
+        tree_width: 0,
+        body_line_count,
+        separator: "",
+        left_pane_width: columns,
+        right_pane_width: 0,
+        left_content_width: columns.saturating_sub(prefix_width),
+        right_content_width: 0,
+        line_number_width,
+        body_start_row,
+        body_end_row: body_start_row + body_line_count.saturating_sub(1),
+        left_pane_start_column: 0,
+        left_pane_end_column: columns.saturating_sub(1),
+        right_pane_start_column: columns,
+        right_pane_end_column: columns,
+    }
+}
+
+pub(crate) fn get_max_pane_offsets_for_mode(
+    view_mode: ViewMode,
+    file: &DiffFileView,
+    layout: &FrameLayout,
+) -> PaneOffsets {
+    match view_mode {
+        ViewMode::SideBySide => get_max_pane_offsets(file, layout),
+        ViewMode::Unified => PaneOffsets {
+            left: get_max_pane_offset(
+                file.left_max_content_length
+                    .max(file.right_max_content_length),
+                layout.left_content_width,
+            ),
+            right: 0,
+        },
+    }
+}
+
+pub(crate) fn get_pane_for_column_in_mode(
+    view_mode: ViewMode,
+    column: usize,
+    layout: &FrameLayout,
+) -> Option<PaneSide> {
+    match view_mode {
+        ViewMode::SideBySide => get_pane_for_column(column, layout),
+        ViewMode::Unified => Some(PaneSide::Left),
+    }
+}
+
+/// Inputs for rendering one unified-view display row. Bundled to keep the
+/// formatter under the argument-count lint.
+#[derive(Clone, Copy)]
+struct UnifiedLineInput<'a> {
+    file: &'a DiffFileView,
+    file_index: usize,
+    highlight_cache: &'a RefCell<HighlightCache>,
+    row: Option<&'a UnifiedRow>,
+    layout: &'a FrameLayout,
+    horizontal_offset: usize,
+    focused: bool,
+    search_query: &'a str,
+    noted: bool,
+}
+
+fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
+    let UnifiedLineInput {
+        file,
+        file_index,
+        highlight_cache,
+        row,
+        layout,
+        horizontal_offset,
+        focused,
+        search_query,
+        noted,
+    } = *input;
+    let width = layout.line_number_width;
+    let (numbers, marker, content, highlight_kind, side, side_line_index) = match row {
+        None => (
+            format!("{} {}", " ".repeat(width), " ".repeat(width)),
+            " ",
+            None,
+            LineHighlightKind::None,
+            Side::Right,
+            None,
+        ),
+        Some(row) => {
+            let old_number = row
+                .left_index
+                .map(|index| format!("{:>width$}", index + 1))
+                .unwrap_or_else(|| " ".repeat(width));
+            let new_number = row
+                .right_index
+                .map(|index| format!("{:>width$}", index + 1))
+                .unwrap_or_else(|| " ".repeat(width));
+            // Deletions read (and highlight) from the base file, additions and
+            // context from the head file — mirrors unified_row_text.
+            let (marker, highlight_kind, side, side_line_index) = match row.kind {
+                UnifiedRowKind::Deleted => {
+                    ("-", LineHighlightKind::Deleted, Side::Left, row.left_index)
+                }
+                UnifiedRowKind::Added => {
+                    ("+", LineHighlightKind::Added, Side::Right, row.right_index)
+                }
+                UnifiedRowKind::Context | UnifiedRowKind::Changed => {
+                    (" ", LineHighlightKind::None, Side::Right, row.right_index)
+                }
+            };
+            (
+                format!("{old_number} {new_number}"),
+                marker,
+                unified_row_text(file, row),
+                highlight_kind,
+                side,
+                side_line_index,
+            )
+        }
+    };
+    let highlight = match side {
+        Side::Left => PaneHighlightSource {
+            cache: highlight_cache,
+            file_index,
+            side,
+            language: file.left_language.as_deref(),
+            lines: &file.left_lines,
+        },
+        Side::Right => PaneHighlightSource {
+            cache: highlight_cache,
+            file_index,
+            side,
+            language: file.right_language.as_deref(),
+            lines: &file.right_lines,
+        },
+    };
+
+    let numbers = format!("{numbers}\u{2502}");
+    let marker_text = format!("{marker} ");
+    let prefix = format!("{numbers}{marker_text}");
+    let prefix_width = display_width(&prefix);
+    let tint_background = tint_for(highlight_kind, focused);
+
+    if layout.left_pane_width <= prefix_width {
+        return vec![Span::styled(
+            fit_line(&prefix, layout.left_pane_width),
+            base_style(tint_background),
+        )];
+    }
+
+    let content_width = layout.left_pane_width - prefix_width;
+    let content_text = content.map(normalize_content).unwrap_or_default();
+    let visible_content = slice_columns(&content_text, horizontal_offset, content_width);
+    let padded_visible_content = pad_to_width(visible_content, content_width);
+
+    let mut content_spans = highlighted_window_spans(
+        &highlight,
+        content.and(side_line_index),
+        &content_text,
+        &padded_visible_content,
+        horizontal_offset,
+        content_width,
+        tint_background,
+    );
+    let emphasis = row.and_then(|row| match row.kind {
+        UnifiedRowKind::Deleted => row
+            .left_index
+            .and_then(|index| file.left_line_emphasis.get(&index))
+            .map(|ranges| (ranges, COLOR_BG_DELETED_EMPHASIS)),
+        UnifiedRowKind::Added => row
+            .right_index
+            .and_then(|index| file.right_line_emphasis.get(&index))
+            .map(|ranges| (ranges, COLOR_BG_ADDED_EMPHASIS)),
+        UnifiedRowKind::Context | UnifiedRowKind::Changed => None,
+    });
+    if let Some((ranges, bg)) = emphasis {
+        let visible: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter_map(|range| {
+                emphasis_char_range_in_window(
+                    &content_text,
+                    *range,
+                    horizontal_offset,
+                    content_width,
+                    &padded_visible_content,
+                )
+            })
+            .collect();
+        if !visible.is_empty() {
+            content_spans = apply_range_emphasis(content_spans, &visible, |style| style.bg(bg));
+        }
+    }
+    content_spans = apply_range_emphasis(
+        content_spans,
+        &match_ranges(&padded_visible_content, search_query),
+        |style| style.bg(COLOR_SEARCH_MATCH_BG).fg(COLOR_SEARCH_MATCH_FG),
+    );
+
+    let marker_style = match highlight_kind {
+        LineHighlightKind::Deleted => base_style(tint_background).fg(COLOR_STATUS_DELETED),
+        LineHighlightKind::Added => base_style(tint_background).fg(COLOR_STATUS_ADDED),
+        LineHighlightKind::None => base_style(tint_background),
+    };
+    let (numbers, gutter_style) = if noted {
+        // Noted line: amber gutter bar replaces the separator.
+        (
+            numbers.replace('\u{2502}', "\u{258c}"),
+            base_style(tint_background).fg(COLOR_STATUS_MODIFIED),
+        )
+    } else {
+        (numbers, base_style(tint_background).fg(COLOR_GUTTER))
+    };
+    let mut spans = vec![
+        Span::styled(numbers, gutter_style),
+        Span::styled(marker_text, marker_style),
+    ];
+    spans.extend(content_spans);
+    spans
+}
+
+fn get_max_pane_offset(max_content_length: usize, content_width: usize) -> usize {
+    if content_width == 0 {
+        0
+    } else {
+        max_content_length.saturating_sub(content_width)
+    }
+}
+
+pub(crate) fn get_max_pane_offsets(file: &DiffFileView, layout: &FrameLayout) -> PaneOffsets {
+    PaneOffsets {
+        left: get_max_pane_offset(file.left_max_content_length, layout.left_content_width),
+        right: get_max_pane_offset(file.right_max_content_length, layout.right_content_width),
+    }
+}
+
+pub(crate) fn get_pane_for_column(column: usize, layout: &FrameLayout) -> Option<PaneSide> {
+    if column >= layout.left_pane_start_column && column <= layout.left_pane_end_column {
+        return Some(PaneSide::Left);
+    }
+
+    if column >= layout.right_pane_start_column && column <= layout.right_pane_end_column {
+        return Some(PaneSide::Right);
+    }
+
+    None
+}
+
+const COLOR_TREE_SELECTED_BG: Color = Color::Rgb(40, 44, 56);
+const COLOR_TREE_DIRECTORY: Color = Color::Rgb(130, 138, 156);
+const COLOR_TREE_REVIEWED: Color = Color::Rgb(120, 180, 120);
+
+/// Left-truncate to at most `width` display columns keeping the tail, so
+/// deep paths stay recognizable. The result can be one column short of
+/// `width` when a wide character would straddle the ellipsis boundary.
+fn truncate_keep_tail(value: &str, width: usize) -> String {
+    if display_width(value) <= width {
+        return value.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let tail_budget = width - 1; // one column for the ellipsis
+    let mut tail_width = 0usize;
+    let mut start = chars.len();
+    while start > 0 {
+        let char_width = char_display_width(chars[start - 1]);
+        if tail_width + char_width > tail_budget {
+            break;
+        }
+        tail_width += char_width;
+        start -= 1;
+    }
+    let tail: String = chars[start..].iter().collect();
+    format!("\u{2026}{tail}")
+}
+
+const COLOR_STATUS_MODIFIED: Color = Color::Rgb(212, 184, 92);
+const COLOR_STATUS_ADDED: Color = Color::Rgb(120, 180, 120);
+const COLOR_STATUS_DELETED: Color = Color::Rgb(204, 110, 110);
+const COLOR_STATUS_RENAMED: Color = Color::Rgb(110, 150, 210);
+
+fn status_color(status: char) -> Color {
+    match status {
+        'A' => COLOR_STATUS_ADDED,
+        'D' => COLOR_STATUS_DELETED,
+        'R' | 'C' => COLOR_STATUS_RENAMED,
+        _ => COLOR_STATUS_MODIFIED,
+    }
+}
+
+/// Inputs for rendering one file-tree sidebar cell. Bundled to keep the
+/// formatter under the argument-count lint.
+#[derive(Clone, Copy)]
+struct TreeCellInput<'a> {
+    tree_rows: &'a [TreeRow],
+    row_index: usize,
+    files: &'a [DiffFileView],
+    selected_file_index: usize,
+    reviewed_flags: &'a [bool],
+    changed_since_review: &'a [bool],
+    collapsed_dirs: &'a HashSet<String>,
+    width: usize,
+}
+
+fn format_tree_cell(input: &TreeCellInput<'_>) -> Vec<Span<'static>> {
+    let TreeCellInput {
+        tree_rows,
+        row_index,
+        files,
+        selected_file_index,
+        reviewed_flags,
+        changed_since_review,
+        collapsed_dirs,
+        width,
+    } = *input;
+    let Some(row) = tree_rows.get(row_index) else {
+        return vec![Span::raw(" ".repeat(width))];
+    };
+
+    match row {
+        TreeRow::Directory { path } => {
+            let marker = if collapsed_dirs.contains(path) {
+                "\u{25b8} " // collapsed
+            } else {
+                "\u{25be} " // expanded
+            };
+            let label_width = width.saturating_sub(2);
+            let text = format!(
+                "{marker}{}",
+                pad_to_width(truncate_keep_tail(path, label_width), label_width)
+            );
+            vec![Span::styled(text, dir_style())]
+        }
+        TreeRow::File { file_index } => {
+            let file = &files[*file_index];
+            let status = file.descriptor.raw_status.chars().next().unwrap_or(' ');
+            let reviewed = reviewed_flags.get(*file_index).copied().unwrap_or(false);
+            let changed_since = changed_since_review
+                .get(*file_index)
+                .copied()
+                .unwrap_or(false);
+            let added = file.right_added_line_indexes.len();
+            let deleted = file.left_deleted_line_indexes.len();
+            let name = file_name(&file.descriptor.display_path);
+
+            let row_bg = if *file_index == selected_file_index {
+                Some(COLOR_TREE_SELECTED_BG)
+            } else {
+                None
+            };
+            let style_with_bg = |mut style: Style| {
+                if let Some(bg) = row_bg {
+                    style = style.bg(bg).add_modifier(Modifier::BOLD);
+                }
+                style
+            };
+
+            // Right-aligned tail: reviewed mark or +adds -dels stats.
+            let (tail_text, tail_style) = if reviewed {
+                (
+                    "\u{2713} ".to_string(),
+                    style_with_bg(Style::default().fg(COLOR_TREE_REVIEWED)),
+                )
+            } else if changed_since {
+                // Reviewed before, edited since — needs another look.
+                (
+                    format!("\u{0394} +{added} -{deleted} "),
+                    style_with_bg(Style::default().fg(COLOR_STATUS_MODIFIED)),
+                )
+            } else {
+                (format!("+{added} -{deleted} "), style_with_bg(dir_style()))
+            };
+            let tail_width = display_width(&tail_text);
+
+            // Reviewed files dim out so the remaining work stands out.
+            let name_style = if reviewed {
+                style_with_bg(dir_style())
+            } else {
+                style_with_bg(Style::default())
+            };
+            let status_style = if reviewed {
+                style_with_bg(dir_style())
+            } else {
+                style_with_bg(Style::default().fg(status_color(status)))
+            };
+
+            let name_width = width.saturating_sub(tail_width + 5);
+            let name_text = pad_to_width(truncate_keep_tail(name, name_width), name_width);
+
+            vec![
+                Span::styled("  ".to_string(), style_with_bg(Style::default())),
+                Span::styled(status.to_string(), status_style),
+                Span::styled(" ".to_string(), style_with_bg(Style::default())),
+                Span::styled(name_text, name_style),
+                Span::styled(" ".to_string(), style_with_bg(Style::default())),
+                Span::styled(tail_text, tail_style),
+            ]
+        }
+    }
+}
+
+/// Everything render_frame needs to draw one frame. A struct rather than a
+/// parameter list so adding a feature adds a field, not a 26th argument.
+/// Frame inputs that don't live in [`AppState`]: the session-owned comparison,
+/// keybindings, highlight cache, the current file's noted lines, the terminal
+/// size, and the watch/scope flags. Everything else `render_frame` needs is
+/// read directly from `&AppState`.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderCtx<'a> {
+    pub(crate) comparison: &'a ResolvedComparison,
+    pub(crate) keybindings: &'a KeyBindings,
+    /// Lazy per-(file, side) styled-range cache; owned by the event loop and
+    /// invalidated whenever the file views are rebuilt.
+    pub(crate) highlight_cache: &'a RefCell<HighlightCache>,
+    /// 1-based head-file lines of the current file that carry a note.
+    pub(crate) noted_lines: &'a HashSet<LineNumber>,
+    pub(crate) columns: u16,
+    pub(crate) rows: u16,
+    pub(crate) watching: bool,
+    /// True when the diff is narrowed to a single commit of the range.
+    pub(crate) commit_scoped: bool,
+}
+
+/// Per-frame geometry computed once in `render_frame` and shared, by reference,
+/// with the header/body/footer renderers so each takes a handful of arguments
+/// instead of a dozen.
+struct FrameLayoutCtx<'a> {
+    layout: &'a FrameLayout,
+    display_rows: &'a [BodyRow],
+    tree_rows: &'a [TreeRow],
+    tree_scroll: usize,
+    clamped_scroll_offset: usize,
+    clamped_pane_offsets: PaneOffsets,
+    max_pane_offsets: PaneOffsets,
+    current_file: &'a DiffFileView,
+}
+
+/// Render the scrollable body: one line per visible display row, each a tree
+/// cell (when the sidebar is open) plus the unified or side-by-side panes.
+fn render_body_rows(
+    app: &AppState,
+    files: &[DiffFileView],
+    ctx: &RenderCtx<'_>,
+    frame: &FrameLayoutCtx<'_>,
+) -> Vec<Line<'static>> {
+    let layout = frame.layout;
+    let display_rows = frame.display_rows;
+    let tree_rows = frame.tree_rows;
+    let tree_scroll = frame.tree_scroll;
+    let clamped_scroll_offset = frame.clamped_scroll_offset;
+    let clamped_pane_offsets = frame.clamped_pane_offsets;
+    let current_file = frame.current_file;
+    let file_index = app.file_index;
+    let reviewed_flags = app.reviewed_flags();
+    let changed_since_review = app.changed_since_review_flags();
+    let collapsed_dirs = &app.collapsed_dirs;
+    let focused_hunk_lines = app.focused_hunk_lines.as_ref();
+    let view_mode = app.prefs.view_mode;
+    let search_query = app.active_search_query();
+    let highlight_cache = ctx.highlight_cache;
+    let noted_lines = ctx.noted_lines;
+
+    let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(layout.body_line_count);
+    for row in 0..layout.body_line_count {
+        let display_index = clamped_scroll_offset + row;
+
+        let mut row_spans: Vec<Span<'static>> = Vec::new();
+        if layout.tree_width > 0 {
+            row_spans.extend(format_tree_cell(&TreeCellInput {
+                tree_rows,
+                row_index: tree_scroll + row,
+                files,
+                selected_file_index: file_index,
+                reviewed_flags,
+                changed_since_review,
+                collapsed_dirs,
+                width: layout.tree_width,
+            }));
+            row_spans.push(Span::styled(TREE_SEPARATOR.to_string(), dir_style()));
+        }
+
+        let body_width = layout.columns.saturating_sub(
+            layout.tree_width
+                + if layout.tree_width > 0 {
+                    display_width(TREE_SEPARATOR)
+                } else {
+                    0
+                },
+        );
+        let line_number = match display_rows.get(display_index) {
+            Some(BodyRow::Line(raw)) => *raw,
+            Some(BodyRow::Fold { first, hidden }) => {
+                let marker = format!(
+                    "\u{00b7}\u{00b7}\u{00b7} {hidden} unchanged lines ({}-{}) \u{00b7}\u{00b7}\u{00b7}",
+                    first + 1,
+                    first + hidden
+                );
+                let pad = body_width.saturating_sub(display_width(&marker)) / 2;
+                row_spans.push(Span::styled(
+                    fit_line(&format!("{}{marker}", " ".repeat(pad)), body_width),
+                    dir_style(),
+                ));
+                body_lines.push(Line::from(row_spans));
+                continue;
+            }
+            None => {
+                row_spans.push(Span::raw(" ".repeat(body_width)));
+                body_lines.push(Line::from(row_spans));
+                continue;
+            }
+        };
+        let focused = focused_hunk_lines
+            .map(|lines| lines.contains(&line_number))
+            .unwrap_or(false);
+
+        if view_mode == ViewMode::Unified {
+            let unified_row = current_file.unified_rows.get(line_number);
+            let noted = unified_row
+                .and_then(|row| row.right_index)
+                .is_some_and(|index| noted_lines.contains(&LineNumber::from_row_index(index)));
+            row_spans.extend(format_unified_line(&UnifiedLineInput {
+                file: current_file,
+                file_index,
+                highlight_cache,
+                row: unified_row,
+                layout,
+                horizontal_offset: clamped_pane_offsets.left,
+                focused,
+                search_query,
+                noted,
+            }));
+            body_lines.push(Line::from(row_spans));
+            continue;
+        }
+
+        // Aligned model: this display row knows which line (if any) each pane
+        // shows, so an insertion on one side leaves a blank row on the other
+        // instead of letting the panes drift.
+        let aligned_row = current_file.aligned_rows.get(line_number);
+        let left_index = aligned_row.and_then(|row| row.left_index);
+        let right_index = aligned_row.and_then(|row| row.right_index);
+        let left_line = left_index
+            .and_then(|index| current_file.left_lines.get(index))
+            .map(String::as_str);
+        let right_line = right_index
+            .and_then(|index| current_file.right_lines.get(index))
+            .map(String::as_str);
+        let row_kind = aligned_row.map(|row| row.kind);
+        let left_highlight_kind = match row_kind {
+            Some(UnifiedRowKind::Deleted | UnifiedRowKind::Changed) if left_line.is_some() => {
+                LineHighlightKind::Deleted
+            }
+            _ => LineHighlightKind::None,
+        };
+        let right_highlight_kind = match row_kind {
+            Some(UnifiedRowKind::Added | UnifiedRowKind::Changed) if right_line.is_some() => {
+                LineHighlightKind::Added
+            }
+            _ => LineHighlightKind::None,
+        };
+
+        let left_highlight = PaneHighlightSource {
+            cache: highlight_cache,
+            file_index,
+            side: Side::Left,
+            language: current_file.left_language.as_deref(),
+            lines: &current_file.left_lines,
+        };
+        let right_highlight = PaneHighlightSource {
+            cache: highlight_cache,
+            file_index,
+            side: Side::Right,
+            language: current_file.right_language.as_deref(),
+            lines: &current_file.right_lines,
+        };
+        let left_rendered = format_pane_line(&PaneLineInput {
+            line_value: left_line,
+            line_index: left_index,
+            pane_width: layout.left_pane_width,
+            line_number_width: layout.line_number_width,
+            highlight_kind: left_highlight_kind,
+            horizontal_offset: clamped_pane_offsets.left,
+            highlight: &left_highlight,
+            focused,
+            search_query,
+            emphasis: left_index
+                .and_then(|index| current_file.left_line_emphasis.get(&index))
+                .map(Vec::as_slice),
+        });
+        let noted = right_index
+            .is_some_and(|index| noted_lines.contains(&LineNumber::from_row_index(index)));
+        let right_rendered = format_pane_line_noted(
+            &PaneLineInput {
+                line_value: right_line,
+                line_index: right_index,
+                pane_width: layout.right_pane_width,
+                line_number_width: layout.line_number_width,
+                highlight_kind: right_highlight_kind,
+                horizontal_offset: clamped_pane_offsets.right,
+                highlight: &right_highlight,
+                focused,
+                search_query,
+                emphasis: right_index
+                    .and_then(|index| current_file.right_line_emphasis.get(&index))
+                    .map(Vec::as_slice),
+            },
+            noted,
+        );
+
+        row_spans.reserve(left_rendered.len() + right_rendered.len() + 1);
+        row_spans.extend(left_rendered);
+        row_spans.push(Span::raw(layout.separator));
+        row_spans.extend(right_rendered);
+        body_lines.push(Line::from(row_spans));
+    }
+    body_lines
+}
+
+/// The two-line header: the file path plus per-file meta (status, review state,
+/// hunk counter), then the comparison-context summary line.
+fn render_header(
+    app: &AppState,
+    files: &[DiffFileView],
+    ctx: &RenderCtx<'_>,
+    frame: &FrameLayoutCtx<'_>,
+) -> Vec<Line<'static>> {
+    let layout = frame.layout;
+    let display_rows = frame.display_rows;
+    let clamped_scroll_offset = frame.clamped_scroll_offset;
+    let current_file = frame.current_file;
+    let comparison = ctx.comparison;
+    let commit_scoped = ctx.commit_scoped;
+    let watching = ctx.watching;
+    let file_index = app.file_index;
+    let view_mode = app.prefs.view_mode;
+    let reviewed_count = app.reviewed_count();
+    let current_file_reviewed = app.is_current_file_reviewed();
+    let changed_since_review = app.changed_since_review_flags();
+
+    let mut lines = Vec::new();
+    let side_summary = if comparison.includes_uncommitted {
+        format!(
+            "left: {} ({})  right: working tree ({} + local changes)",
+            comparison.base_ref,
+            short_commit(&comparison.base_commit),
+            comparison.head_ref
+        )
+    } else {
+        format!(
+            "left: {} ({})  right: {} ({})",
+            comparison.base_ref,
+            short_commit(&comparison.base_commit),
+            comparison.head_ref,
+            short_commit(&comparison.head_commit)
+        )
+    };
+
+    let hunk_starts = build_hunk_start_lines(current_file, view_mode);
+    let hunk_meta = if hunk_starts.is_empty() {
+        String::new()
+    } else {
+        let anchor = raw_line_at(display_rows, clamped_scroll_offset);
+        let current_hunk = hunk_starts
+            .partition_point(|start| *start <= anchor + 3)
+            .max(1);
+        format!(
+            " hunk {}/{}",
+            current_hunk.min(hunk_starts.len()),
+            hunk_starts.len()
+        )
+    };
+    let review_label = if current_file_reviewed {
+        "reviewed"
+    } else if changed_since_review
+        .get(file_index)
+        .copied()
+        .unwrap_or(false)
+    {
+        "changed since review"
+    } else {
+        "unreviewed"
+    };
+    let file_meta = format!(
+        "  file {}/{} [{}] [{}]{}",
+        file_index + 1,
+        files.len(),
+        current_file.descriptor.raw_status,
+        review_label,
+        hunk_meta,
+    );
+    // On a very narrow frame the meta alone can exceed the width; clamp it so
+    // the header line never overflows (the path is dropped first).
+    let file_meta = if display_width(&file_meta) > layout.columns {
+        fit_line(&file_meta, layout.columns)
+    } else {
+        file_meta
+    };
+    let path_width = layout.columns.saturating_sub(display_width(&file_meta));
+    let path_text = truncate_keep_tail(&current_file.descriptor.display_path, path_width);
+    let path_pad = layout
+        .columns
+        .saturating_sub(display_width(&path_text) + display_width(&file_meta));
+    lines.push(Line::from(vec![
+        Span::styled(
+            path_text,
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+        ),
+        Span::raw(file_meta),
+        Span::raw(" ".repeat(path_pad)),
+    ]));
+    let total_added: usize = files
+        .iter()
+        .map(|file| file.right_added_line_indexes.len())
+        .sum();
+    let total_deleted: usize = files
+        .iter()
+        .map(|file| file.left_deleted_line_indexes.len())
+        .sum();
+    // Drop the verbose left/right summary first when the pane is narrow —
+    // truncation should shed the least important segment, not slice whatever
+    // lands last.
+    let core_meta = format!(
+        "{}{}  +{} -{}  reviewed {}/{}{}",
+        comparison.summary,
+        if commit_scoped { " [commit scope]" } else { "" },
+        total_added,
+        total_deleted,
+        reviewed_count,
+        files.len(),
+        if watching { "  [watching]" } else { "" },
+    );
+    let with_sides = format!("{core_meta}  {side_summary}");
+    let header_meta = if display_width(&with_sides) <= layout.columns {
+        with_sides
+    } else {
+        core_meta
+    };
+    lines.push(Line::styled(
+        fit_line(&header_meta, layout.columns),
+        dir_style(),
+    ));
+    lines
+}
+
+/// The footer: an optional log panel, a horizontal rule, the key legend, and
+/// the scroll/pane-offset/search status line.
+fn render_footer(
+    app: &AppState,
+    ctx: &RenderCtx<'_>,
+    frame: &FrameLayoutCtx<'_>,
+    first_visible_line: usize,
+    last_visible_line: usize,
+) -> Vec<Line<'static>> {
+    let layout = frame.layout;
+    let display_rows = frame.display_rows;
+    let clamped_pane_offsets = frame.clamped_pane_offsets;
+    let max_pane_offsets = frame.max_pane_offsets;
+    let keybindings = ctx.keybindings;
+    let search_status_text = app.search_status_text();
+    let log_entries = if app.prefs.show_log {
+        Some(app.log_entries())
+    } else {
+        None
+    };
+
+    let mut lines = Vec::new();
+    if let Some(entries) = log_entries {
+        lines.push(Line::styled(
+            fit_line(
+                &format!(
+                    "\u{2500}\u{2500} log {}",
+                    "\u{2500}".repeat(layout.columns.saturating_sub(8))
+                ),
+                layout.columns,
+            ),
+            dir_style(),
+        ));
+        let visible = crate::app::LOG_PANEL_ROWS - 1;
+        let start = entries.len().saturating_sub(visible);
+        for index in 0..visible {
+            let text = entries.get(start + index).map(String::as_str).unwrap_or("");
+            lines.push(Line::styled(fit_line(text, layout.columns), dir_style()));
+        }
+    }
+    lines.push(horizontal_rule(layout.columns));
+    lines.push(Line::from(fit_line(
+        &key_legend(keybindings),
+        layout.columns,
+    )));
+    let mut status_parts = vec![format!(
+        "rows {first_visible_line}-{last_visible_line}/{}",
+        display_rows.len()
+    )];
+    if clamped_pane_offsets.left > 0 {
+        status_parts.push(format!(
+            "xL {}/{}",
+            clamped_pane_offsets.left, max_pane_offsets.left
+        ));
+    }
+    if clamped_pane_offsets.right > 0 {
+        status_parts.push(format!(
+            "xR {}/{}",
+            clamped_pane_offsets.right, max_pane_offsets.right
+        ));
+    }
+    if !search_status_text.is_empty() {
+        status_parts.push(search_status_text);
+    }
+    lines.push(Line::styled(
+        fit_line(&status_parts.join("  "), layout.columns),
+        dir_style(),
+    ));
+    lines
+}
+
+pub(crate) fn render_frame(
+    app: &AppState,
+    files: &[DiffFileView],
+    ctx: &RenderCtx<'_>,
+) -> RenderFrameOutput {
+    let keybindings = ctx.keybindings;
+    let columns = ctx.columns;
+    let rows = ctx.rows;
+    let file_index = app.file_index;
+    let scroll_offset = app.scroll_offset;
+    let pane_offsets = app.current_offsets();
+    let view_mode = app.prefs.view_mode;
+    let show_file_tree = app.prefs.show_file_tree || app.is_goto_input_mode();
+    let tree_filter = app.goto_filter();
+    let show_help = app.is_help_visible();
+    let commit_overlay = app.commit_overlay_view();
+    let tree_width = app.prefs.tree_width.get();
+    let split_percent = app.prefs.split_percent.get();
+    let log_entries = if app.prefs.show_log {
+        Some(app.log_entries())
+    } else {
+        None
+    };
+    let collapsed_dirs = &app.collapsed_dirs;
+    let current_file = &files[file_index];
+    let max_lines = get_visible_line_count(current_file, view_mode);
+    // Reuse the AppState-memoized rows (the keypress handler just populated the
+    // cache for this same key) rather than rebuilding them here.
+    let display_rows = app.current_display_rows(files);
+    let mut layout = create_layout_for_mode(
+        view_mode,
+        columns,
+        rows,
+        max_lines,
+        show_file_tree,
+        tree_width,
+        split_percent,
+    );
+    let log_rows = if log_entries.is_some() {
+        crate::app::LOG_PANEL_ROWS
+    } else {
+        0
+    };
+    layout.body_line_count = layout.body_line_count.saturating_sub(log_rows).max(1);
+    layout.body_end_row = layout.body_start_row + layout.body_line_count.saturating_sub(1);
+
+    let tree_rows = if layout.tree_width > 0 {
+        build_tree_rows_collapsed(files, tree_filter, collapsed_dirs)
+    } else {
+        Vec::new()
+    };
+    let tree_scroll = if tree_rows.is_empty() {
+        0
+    } else {
+        let selected_row = tree_row_for_file(&tree_rows, file_index).unwrap_or(0);
+        tree_scroll_for_selection(selected_row, tree_rows.len(), layout.body_line_count)
+    };
+    let max_scroll = display_rows.len().saturating_sub(layout.body_line_count);
+    let clamped_scroll_offset = scroll_offset.min(max_scroll);
+    let max_pane_offsets = get_max_pane_offsets_for_mode(view_mode, current_file, &layout);
+    let clamped_pane_offsets = PaneOffsets {
+        left: pane_offsets.left.min(max_pane_offsets.left),
+        right: pane_offsets.right.min(max_pane_offsets.right),
+    };
+
+    let frame_ctx = FrameLayoutCtx {
+        layout: &layout,
+        display_rows: &display_rows,
+        tree_rows: &tree_rows,
+        tree_scroll,
+        clamped_scroll_offset,
+        clamped_pane_offsets,
+        max_pane_offsets,
+        current_file,
+    };
+    let body_lines = render_body_rows(app, files, ctx, &frame_ctx);
+
+    let first_visible_line = if display_rows.is_empty() {
+        0
+    } else {
+        clamped_scroll_offset + 1
+    };
+    let last_visible_line = if display_rows.is_empty() {
+        0
+    } else {
+        display_rows
+            .len()
+            .min(clamped_scroll_offset + layout.body_line_count)
+    };
+
+    let mut lines = render_header(app, files, ctx, &frame_ctx);
+    // Separator between the header and the body/overlay.
+    lines.push(horizontal_rule(layout.columns));
+    if let Some((items, selected)) = commit_overlay {
+        lines.extend(commit_overlay_lines(
+            items,
+            selected,
+            layout.columns,
+            layout.body_line_count,
+        ));
+    } else if show_help {
+        let mut overlay = help_lines(keybindings, layout.columns);
+        overlay.truncate(layout.body_line_count);
+        while overlay.len() < layout.body_line_count {
+            overlay.push(Line::from(" ".repeat(layout.columns)));
+        }
+        lines.extend(overlay);
+    } else {
+        lines.extend(body_lines);
+    }
+    lines.extend(render_footer(
+        app,
+        ctx,
+        &frame_ctx,
+        first_visible_line,
+        last_visible_line,
+    ));
+
+    RenderFrameOutput {
+        lines,
+        max_scroll,
+        clamped_pane_offsets,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::Span;
+
+    use super::{
+        RenderCtx, apply_range_emphasis, emphasis_char_range_in_window, format_pane_line,
+        match_ranges, render_frame, spans_from_styled_ranges, truncate_keep_tail,
+    };
+    use crate::app::AppState;
+    use crate::config::KeyBindings;
+    use crate::git::CommitEntry;
+    use crate::highlight::HighlightCache;
+    use crate::model::{
+        DiffFileDescriptor, DiffFileView, FileContentSource, LineHighlightKind, ResolvedComparison,
+        StrategyId, UnifiedRow, UnifiedRowKind, ViewMode,
+    };
+    use crate::text::display_width;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    fn concatenated(spans: &[Span<'static>]) -> String {
+        spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn styled_range_slicing_clips_to_the_visible_window() {
+        let styled = vec![
+            (Style::default().fg(Color::Red), 0..4),
+            (Style::default().fg(Color::Blue), 4..10),
+        ];
+
+        let spans = spans_from_styled_ranges("abcdefghij", &styled, 2, 5, None);
+
+        let texts: Vec<&str> = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(texts, vec!["cd", "efg"]);
+        assert_eq!(spans[0].style.fg, Some(Color::Red));
+        assert_eq!(spans[1].style.fg, Some(Color::Blue));
+    }
+
+    #[test]
+    fn styled_range_slicing_pads_past_end_of_line() {
+        let styled = vec![(Style::default().fg(Color::Red), 0..10)];
+
+        let spans = spans_from_styled_ranges("abcdefghij", &styled, 8, 5, None);
+
+        assert_eq!(concatenated(&spans), "ij   ");
+        // Offset entirely past the line: pure padding.
+        let spans = spans_from_styled_ranges("abcdefghij", &styled, 20, 5, None);
+        assert_eq!(concatenated(&spans), "     ");
+    }
+
+    #[test]
+    fn styled_range_slicing_fills_gaps_and_applies_tint() {
+        // Ranges only cover part of the line (e.g. a truncated long line).
+        let styled = vec![(Style::default().fg(Color::Red), 0..2)];
+        let tint = Some(Color::Rgb(1, 2, 3));
+
+        let spans = spans_from_styled_ranges("abcdef", &styled, 0, 8, tint);
+
+        assert_eq!(concatenated(&spans), "abcdef  ");
+        assert!(spans.iter().all(|span| span.style.bg == tint));
+        assert_eq!(spans[0].style.fg, Some(Color::Red));
+        assert_eq!(spans[1].style.fg, None);
+    }
+
+    #[test]
+    fn match_ranges_finds_all_occurrences_in_char_coords() {
+        assert_eq!(match_ranges("abcabc", "bc"), vec![(1, 3), (4, 6)]);
+        assert_eq!(match_ranges("abc", ""), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn emphasis_splits_spans_at_range_boundaries() {
+        let spans = vec![Span::raw("hello world")];
+        let patched = apply_range_emphasis(spans, &[(6, 11)], |style| style.bg(Color::Yellow));
+
+        let texts: Vec<&str> = patched.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(texts, vec!["hello ", "world"]);
+        assert_eq!(patched[0].style, Style::default());
+        assert_eq!(patched[1].style.bg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn truncate_keep_tail_counts_columns_not_chars() {
+        // ASCII behavior unchanged.
+        assert_eq!(truncate_keep_tail("src/deep/path.rs", 8), "\u{2026}path.rs");
+        assert_eq!(truncate_keep_tail("short", 8), "short");
+        // "日本語ファイル.rs" is 17 columns; budget 8 keeps a 7-column tail.
+        assert_eq!(
+            truncate_keep_tail("日本語ファイル.rs", 8),
+            "\u{2026}イル.rs"
+        );
+        assert!(display_width(&truncate_keep_tail("日本語ファイル.rs", 8)) <= 8);
+    }
+
+    #[test]
+    fn pane_line_with_wide_chars_fills_exact_pane_width() {
+        use std::cell::RefCell;
+
+        for (line, offset) in [
+            ("let x = \"日本語のコメント\";", 0),
+            ("let x = \"日本語のコメント\";", 5),
+            ("emoji 🦀🦀🦀 line", 7),
+            ("plain ascii", 0),
+        ] {
+            let cache = RefCell::new(crate::highlight::HighlightCache::default());
+            let lines = vec![line.to_string()];
+            let highlight = super::PaneHighlightSource {
+                cache: &cache,
+                file_index: 0,
+                side: crate::highlight::Side::Right,
+                language: None,
+                lines: &lines,
+            };
+            let spans = format_pane_line(&super::PaneLineInput {
+                line_value: Some(line),
+                line_index: Some(0),
+                pane_width: 24,
+                line_number_width: 3,
+                highlight_kind: LineHighlightKind::None,
+                horizontal_offset: offset,
+                highlight: &highlight,
+                focused: false,
+                search_query: "",
+                emphasis: None,
+            });
+            let total: usize = spans.iter().map(|span| display_width(&span.content)).sum();
+            assert_eq!(total, 24, "line={line:?} offset={offset}");
+        }
+    }
+
+    #[test]
+    fn emphasis_range_converts_chars_to_window_chars_through_columns() {
+        // "ab日cd": columns a=0 b=1 日=2..4 c=4 d=5. Emphasis on char 2 (日).
+        let content = "ab日cd";
+        let window = crate::text::slice_columns(content, 0, 10);
+        assert_eq!(
+            emphasis_char_range_in_window(content, (2, 3), 0, 10, &window),
+            Some((2, 3))
+        );
+        // Emphasis on chars 3..5 ("cd") sits at columns 4..6.
+        assert_eq!(
+            emphasis_char_range_in_window(content, (3, 5), 0, 10, &window),
+            Some((3, 5))
+        );
+        // Scrolled 3 columns: window is " cd" (half of 日 became a space).
+        let window = crate::text::slice_columns(content, 3, 10);
+        assert_eq!(window, " cd");
+        // The 日 emphasis now covers only its visible half: window char 0.
+        assert_eq!(
+            emphasis_char_range_in_window(content, (2, 3), 3, 10, &window),
+            Some((0, 1))
+        );
+        // "cd" emphasis lands on window chars 1..3.
+        assert_eq!(
+            emphasis_char_range_in_window(content, (3, 5), 3, 10, &window),
+            Some((1, 3))
+        );
+        // Emphasis scrolled fully out of view yields nothing.
+        assert_eq!(
+            emphasis_char_range_in_window(content, (0, 1), 3, 10, " cd"),
+            None
+        );
+    }
+
+    #[test]
+    fn emphasis_spans_across_span_boundaries() {
+        let spans = vec![Span::raw("foo"), Span::raw("bar")];
+        let patched = apply_range_emphasis(spans, &[(2, 4)], |style| style.bg(Color::Yellow));
+
+        let texts: Vec<&str> = patched.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(texts, vec!["fo", "o", "b", "ar"]);
+        assert_eq!(patched[1].style.bg, Some(Color::Yellow));
+        assert_eq!(patched[2].style.bg, Some(Color::Yellow));
+        assert_eq!(patched[3].style.bg, None);
+    }
+
+    // ---- render_frame snapshot harness ----
+    //
+    // render_frame has no Frame dependency — it returns a Vec<Line>, so these
+    // tests call it directly and snapshot the rendered text grid. The core
+    // invariants (frame fills the terminal height; every line is padded to the
+    // exact terminal width) catch the layout-math regressions the per-function
+    // unit tests above cannot.
+
+    fn test_descriptor(path: &str) -> DiffFileDescriptor {
+        DiffFileDescriptor {
+            raw_status: "M".to_string(),
+            display_path: path.to_string(),
+            base_path: Some(path.to_string()),
+            head_path: Some(path.to_string()),
+            base_source: FileContentSource::Commit,
+            head_source: FileContentSource::Commit,
+        }
+    }
+
+    fn aligned_rows(
+        left_len: usize,
+        right_len: usize,
+        changed: &HashSet<usize>,
+    ) -> Vec<UnifiedRow> {
+        (0..left_len.max(right_len))
+            .map(|index| UnifiedRow {
+                kind: if changed.contains(&index) {
+                    UnifiedRowKind::Changed
+                } else {
+                    UnifiedRowKind::Context
+                },
+                left_index: (index < left_len).then_some(index),
+                right_index: (index < right_len).then_some(index),
+            })
+            .collect()
+    }
+
+    fn unified_rows(
+        left_len: usize,
+        right_len: usize,
+        changed: &HashSet<usize>,
+    ) -> Vec<UnifiedRow> {
+        let mut rows = Vec::new();
+        for index in 0..left_len.max(right_len) {
+            if changed.contains(&index) {
+                if index < left_len {
+                    rows.push(UnifiedRow {
+                        kind: UnifiedRowKind::Deleted,
+                        left_index: Some(index),
+                        right_index: None,
+                    });
+                }
+                if index < right_len {
+                    rows.push(UnifiedRow {
+                        kind: UnifiedRowKind::Added,
+                        left_index: None,
+                        right_index: Some(index),
+                    });
+                }
+            } else {
+                rows.push(UnifiedRow {
+                    kind: UnifiedRowKind::Context,
+                    left_index: (index < left_len).then_some(index),
+                    right_index: (index < right_len).then_some(index),
+                });
+            }
+        }
+        rows
+    }
+
+    fn snapshot_file(path: &str, left: &[&str], right: &[&str], changed: &[usize]) -> DiffFileView {
+        let changed: HashSet<usize> = changed.iter().copied().collect();
+        let left_lines: Vec<String> = left.iter().map(|line| line.to_string()).collect();
+        let right_lines: Vec<String> = right.iter().map(|line| line.to_string()).collect();
+        let left_max = left_lines
+            .iter()
+            .map(|l| display_width(l))
+            .max()
+            .unwrap_or(0);
+        let right_max = right_lines
+            .iter()
+            .map(|l| display_width(l))
+            .max()
+            .unwrap_or(0);
+        DiffFileView {
+            descriptor: test_descriptor(path),
+            review_key: format!("key-{path}"),
+            aligned_rows: aligned_rows(left_lines.len(), right_lines.len(), &changed),
+            unified_rows: unified_rows(left_lines.len(), right_lines.len(), &changed),
+            left_deleted_line_indexes: changed.clone(),
+            right_added_line_indexes: changed.clone(),
+            left_lines,
+            right_lines,
+            left_language: None,
+            right_language: None,
+            left_max_content_length: left_max,
+            right_max_content_length: right_max,
+            left_line_emphasis: HashMap::new(),
+            right_line_emphasis: HashMap::new(),
+        }
+    }
+
+    fn test_comparison() -> ResolvedComparison {
+        ResolvedComparison {
+            strategy_id: StrategyId::Range,
+            base_ref: "main".to_string(),
+            head_ref: "HEAD".to_string(),
+            base_commit: "aaaaaaa".to_string(),
+            head_commit: "bbbbbbb".to_string(),
+            summary: "main..HEAD".to_string(),
+            details: Vec::new(),
+            ahead_count: None,
+            includes_uncommitted: false,
+        }
+    }
+
+    /// Render `app` over `files` at the given terminal size and return the frame
+    /// as one string per line (span contents concatenated, styling dropped).
+    fn render_grid(app: &AppState, files: &[DiffFileView], columns: u16, rows: u16) -> Vec<String> {
+        let comparison = test_comparison();
+        let keybindings = KeyBindings::default();
+        let highlight_cache = RefCell::new(HighlightCache::new());
+        let noted_lines = HashSet::new();
+        let ctx = RenderCtx {
+            comparison: &comparison,
+            keybindings: &keybindings,
+            highlight_cache: &highlight_cache,
+            noted_lines: &noted_lines,
+            columns,
+            rows,
+            watching: false,
+            commit_scoped: false,
+        };
+        render_frame(app, files, &ctx)
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The two invariants every frame must satisfy: it fills the terminal
+    /// height exactly, and every line is padded to the full terminal width.
+    fn assert_fills_terminal(grid: &[String], columns: u16, rows: u16) {
+        assert_eq!(
+            grid.len(),
+            rows as usize,
+            "frame must produce exactly {rows} lines, got {}",
+            grid.len()
+        );
+        for (index, line) in grid.iter().enumerate() {
+            assert_eq!(
+                display_width(line),
+                columns as usize,
+                "line {index} is not padded to width {columns}: {line:?}"
+            );
+        }
+    }
+
+    fn sample_files() -> Vec<DiffFileView> {
+        vec![
+            snapshot_file(
+                "src/alpha.rs",
+                &["fn alpha() {", "    old();", "}"],
+                &["fn alpha() {", "    new();", "}"],
+                &[1],
+            ),
+            snapshot_file(
+                "src/beta.rs",
+                &["let x = 1;", "let y = 2;"],
+                &["let x = 1;", "let y = 3;"],
+                &[1],
+            ),
+        ]
+    }
+
+    #[test]
+    fn side_by_side_frame_fills_terminal() {
+        let files = sample_files();
+        let app = AppState::new(files.len(), vec![false; files.len()], ViewMode::SideBySide);
+        let grid = render_grid(&app, &files, 80, 20);
+        assert_fills_terminal(&grid, 80, 20);
+        // Header carries the path of the current file.
+        assert!(grid[0].contains("src/alpha.rs"), "header: {:?}", grid[0]);
+    }
+
+    #[test]
+    fn unified_frame_fills_terminal() {
+        let files = sample_files();
+        let app = AppState::new(files.len(), vec![false; files.len()], ViewMode::Unified);
+        let grid = render_grid(&app, &files, 80, 20);
+        assert_fills_terminal(&grid, 80, 20);
+    }
+
+    #[test]
+    fn narrow_terminal_still_pads_every_line() {
+        let files = sample_files();
+        let app = AppState::new(files.len(), vec![false; files.len()], ViewMode::SideBySide);
+        // A width that forces header truncation and tight panes.
+        let grid = render_grid(&app, &files, 32, 18);
+        assert_fills_terminal(&grid, 32, 18);
+    }
+
+    #[test]
+    fn tree_sidebar_keeps_invariants_and_lists_files() {
+        let files = sample_files();
+        let mut app = AppState::new(files.len(), vec![false; files.len()], ViewMode::SideBySide);
+        app.prefs.show_file_tree = true;
+        let grid = render_grid(&app, &files, 100, 20);
+        assert_fills_terminal(&grid, 100, 20);
+        let joined = grid.join("\n");
+        assert!(joined.contains("beta.rs"), "tree should list beta.rs");
+    }
+
+    #[test]
+    fn folded_unchanged_region_renders_marker() {
+        // A long unchanged run so folding produces a collapse marker.
+        let lines: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
+        let mut left: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut right = left.clone();
+        left[20] = "changed left";
+        right[20] = "changed right";
+        let files = vec![snapshot_file("src/big.rs", &left, &right, &[20])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.prefs.fold_unchanged = true;
+        let grid = render_grid(&app, &files, 80, 24);
+        assert_fills_terminal(&grid, 80, 24);
+        assert!(
+            grid.iter().any(|line| line.contains("unchanged lines")),
+            "expected a fold marker"
+        );
+    }
+
+    #[test]
+    fn commit_overlay_replaces_body_and_keeps_invariants() {
+        let files = sample_files();
+        let mut app = AppState::new(files.len(), vec![false; files.len()], ViewMode::SideBySide);
+        app.open_commit_overlay(vec![crate::app::CommitListItem::Commit(CommitEntry {
+            short_sha: "abc1234".to_string(),
+            subject: "fix the thing".to_string(),
+            relative_time: "2 days ago".to_string(),
+        })]);
+        let grid = render_grid(&app, &files, 80, 20);
+        assert_fills_terminal(&grid, 80, 20);
+        let joined = grid.join("\n");
+        assert!(joined.contains("fix the thing"), "overlay subject missing");
+    }
+
+    #[test]
+    fn log_panel_keeps_invariants() {
+        let files = sample_files();
+        let mut app = AppState::new(files.len(), vec![false; files.len()], ViewMode::SideBySide);
+        app.prefs.show_log = true;
+        app.push_log("first event");
+        app.push_log("second event");
+        let grid = render_grid(&app, &files, 80, 24);
+        assert_fills_terminal(&grid, 80, 24);
+        let joined = grid.join("\n");
+        assert!(joined.contains("log"), "log panel header missing");
+    }
+
+    #[test]
+    fn get_max_pane_offset_clamps_and_guards_zero_width() {
+        use super::get_max_pane_offset;
+        assert_eq!(get_max_pane_offset(100, 40), 60);
+        // Content fits the pane — no horizontal scroll.
+        assert_eq!(get_max_pane_offset(10, 40), 0);
+        // A zero-width content area can never scroll.
+        assert_eq!(get_max_pane_offset(100, 0), 0);
+    }
+
+    #[test]
+    fn get_pane_for_column_maps_boundaries_and_separator_gap() {
+        use super::{create_layout_for_mode, get_pane_for_column};
+        use crate::model::PaneSide;
+
+        // A wide side-by-side layout: two panes with a separator gap between.
+        let layout = create_layout_for_mode(ViewMode::SideBySide, 80, 24, 200, false, 0, 50);
+        assert_eq!(
+            get_pane_for_column(layout.left_pane_start_column, &layout),
+            Some(PaneSide::Left)
+        );
+        assert_eq!(
+            get_pane_for_column(layout.left_pane_end_column, &layout),
+            Some(PaneSide::Left)
+        );
+        assert_eq!(
+            get_pane_for_column(layout.right_pane_start_column, &layout),
+            Some(PaneSide::Right)
+        );
+        assert_eq!(
+            get_pane_for_column(layout.right_pane_end_column, &layout),
+            Some(PaneSide::Right)
+        );
+        // The gap between the panes belongs to neither.
+        if layout.right_pane_start_column > layout.left_pane_end_column + 1 {
+            assert_eq!(
+                get_pane_for_column(layout.left_pane_end_column + 1, &layout),
+                None
+            );
+        }
+        // Past the right edge: neither pane.
+        assert_eq!(
+            get_pane_for_column(layout.right_pane_end_column + 1, &layout),
+            None
+        );
+    }
+}

@@ -1,0 +1,2077 @@
+//! Terminal application state and the keypress → action state machine.
+//!
+//! [`AppState`] holds everything the event loop needs between frames, grouped
+//! into [`ViewPrefs`], [`ReviewState`], [`SearchState`], [`Caches`], an
+//! [`InputMode`] enum (the search/goto/note prompts) and a [`Modal`] enum (help
+//! / commit overlay). `handle_keypress` resolves keys through the configured
+//! bindings and dispatches to `handle_input_mode` / `dispatch_action`,
+//! returning an [`Effect`] for the event loop to carry out.
+
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+use crate::{
+    config::{Action, KeyBindings},
+    fold::{build_display_rows, build_hunk_start_lines, display_row_for_line, raw_line_at},
+    git::CommitEntry,
+    model::{DiffFileView, LineNumber, PaneOffsets, PaneSide, UnifiedRowKind, ViewMode},
+    render::{
+        SplitPercent, TreeWidth, create_layout_for_mode, get_body_line_count,
+        get_max_pane_offsets_for_mode, get_pane_for_column_in_mode, get_visible_line_count,
+        unified_row_text,
+    },
+    tree::{
+        TreeRow, build_tree_rows_collapsed, filtered_file_indexes, tree_row_for_file,
+        tree_scroll_for_selection,
+    },
+};
+
+const MOUSE_WHEEL_SCROLL_LINES: usize = 3;
+/// Context lines kept above the first change when focusing it on file switch.
+const FILE_SWITCH_CONTEXT_LINES: usize = 3;
+/// Rows the event-log panel occupies (1 separator + entries).
+pub(crate) const LOG_PANEL_ROWS: usize = 5;
+const LOG_CAPACITY: usize = 200;
+const MOUSE_WHEEL_HORIZONTAL_COLUMNS: usize = 8;
+
+/// Which divider a mouse drag is resizing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DragTarget {
+    TreeDivider,
+    PaneDivider,
+}
+
+/// One selectable row of the commit-browsing overlay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CommitListItem {
+    /// Restores the original full comparison; `label` is the display text.
+    Original {
+        label: String,
+    },
+    Commit(CommitEntry),
+}
+
+/// Selection state of the commit-browsing overlay.
+#[derive(Clone, Debug)]
+pub(crate) struct CommitOverlayState {
+    pub(crate) items: Vec<CommitListItem>,
+    pub(crate) selected: usize,
+}
+
+/// The single side effect a keypress asks the event loop to perform. A
+/// keypress yields exactly one of these (most mutate `AppState` in place and
+/// return `None`), so the loop matches one value instead of probing nine
+/// fields of a side-channel struct. Side effects (clipboard, editor, store
+/// writes) stay in the loop, not in `AppState`.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Effect {
+    #[default]
+    None,
+    Quit,
+    Refresh,
+    /// (path, line) to open in the user's editor.
+    OpenEditor(String, LineNumber),
+    /// Path to copy to the system clipboard.
+    CopyPath(String),
+    /// (path, head line, text) of a note to record.
+    AddNote(String, LineNumber, String),
+    /// Export all notes to the clipboard.
+    ExportNotes,
+    /// Open the commit-browsing overlay (the caller fetches the commit list).
+    BrowseCommits,
+    /// Commit (or original-comparison entry) picked in the overlay.
+    PickCommit(CommitListItem),
+    /// (file index, now-reviewed) — the loop persists the review store.
+    ReviewToggled(usize, bool),
+}
+
+/// The text-capture mode the UI is in. Exactly one input prompt can be active
+/// at a time, so the three former `*_input_mode` bool + `*_input` String pairs
+/// collapse into one enum that makes the illegal "two prompts at once" state
+/// unrepresentable. Each variant owns its live edit buffer.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum InputMode {
+    #[default]
+    Normal,
+    Search(String),
+    Goto(String),
+    Note(String),
+}
+
+/// A non-empty set of match line indexes for the current file plus the cursor
+/// into them. Constructed only when there is at least one match, so its mere
+/// presence (as `Some`) means "this file has matches" and `current` is always
+/// a valid index — the empty/invalid combinations are unrepresentable.
+#[derive(Clone, Debug)]
+pub(crate) struct SearchMatches {
+    line_indexes: Vec<usize>,
+    current: usize,
+}
+
+impl SearchMatches {
+    /// `None` when there are no matches; otherwise `current` is clamped in range.
+    fn new(line_indexes: Vec<usize>, current: usize) -> Option<Self> {
+        if line_indexes.is_empty() {
+            return None;
+        }
+        let current = current.min(line_indexes.len() - 1);
+        Some(Self {
+            line_indexes,
+            current,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.line_indexes.len()
+    }
+
+    fn current_line(&self) -> usize {
+        self.line_indexes[self.current]
+    }
+
+    /// Whether stepping `forward` would leave this file's match set.
+    fn at_boundary(&self, forward: bool) -> bool {
+        if forward {
+            self.current + 1 >= self.line_indexes.len()
+        } else {
+            self.current == 0
+        }
+    }
+
+    /// Move the cursor one match in `forward`, wrapping within the file.
+    fn step(&mut self, forward: bool) {
+        if let Some(next) = next_match_index(self.line_indexes.len(), Some(self.current), forward) {
+            self.current = next;
+        }
+    }
+
+    fn set_current(&mut self, index: usize) {
+        self.current = index.min(self.line_indexes.len() - 1);
+    }
+}
+
+/// Search results that persist after the search prompt closes, so match
+/// highlighting and n/N navigation keep working in Normal mode.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SearchState {
+    pub(crate) query: String,
+    matches: Option<SearchMatches>,
+}
+
+/// Persistent view preferences: the knobs seeded from CLI/config at startup
+/// and carried across watch-mode rebuilds. Grouping them collapses five
+/// `initial_*` constructor params into one and shrinks the `AppState` surface.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewPrefs {
+    pub(crate) view_mode: ViewMode,
+    pub(crate) show_file_tree: bool,
+    pub(crate) fold_unchanged: bool,
+    pub(crate) tree_width: TreeWidth,
+    pub(crate) split_percent: SplitPercent,
+    pub(crate) show_log: bool,
+}
+
+impl Default for ViewPrefs {
+    fn default() -> Self {
+        Self {
+            view_mode: ViewMode::default(),
+            show_file_tree: false,
+            fold_unchanged: true,
+            tree_width: TreeWidth::default(),
+            split_percent: SplitPercent::default(),
+            show_log: false,
+        }
+    }
+}
+
+/// Per-file review status and the running reviewed tally.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReviewState {
+    reviewed_by_file: Vec<bool>,
+    changed_since_review_by_file: Vec<bool>,
+    reviewed_count: usize,
+}
+
+/// Memoised derived data. `folds_generation` bumps whenever fold expansion
+/// changes and is part of the display-row cache key.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Caches {
+    folds_generation: u64,
+    #[allow(clippy::type_complexity)]
+    display_rows_cache:
+        RefCell<Option<((usize, ViewMode, bool, u64), Rc<Vec<crate::fold::BodyRow>>)>>,
+}
+
+/// The full-screen modal currently captured, if any. Help and the commit
+/// browser are mutually exclusive, so one enum replaces two flags.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Modal {
+    #[default]
+    None,
+    Help,
+    Commits(CommitOverlayState),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AppState {
+    pub(crate) file_index: usize,
+    pub(crate) scroll_offset: usize,
+    pane_offsets_by_file: Vec<PaneOffsets>,
+    hunk_anchor_by_file: Vec<Option<usize>>,
+    review: ReviewState,
+    input_mode: InputMode,
+    search: SearchState,
+    pub(crate) focused_hunk_lines: Option<HashSet<usize>>,
+    pub(crate) prefs: ViewPrefs,
+    drag_target: Option<DragTarget>,
+    expanded_folds_by_file: Vec<HashSet<usize>>,
+    pub(crate) collapsed_dirs: HashSet<String>,
+    /// One-shot status message (action feedback); cleared on the next key.
+    pub(crate) notice: Option<String>,
+    /// Active full-screen modal (help / commit browser); captures all input.
+    modal: Modal,
+    log_entries: VecDeque<String>,
+    session_start: Instant,
+    caches: Caches,
+}
+
+impl AppState {
+    pub(crate) fn new(file_count: usize, reviewed_by_file: Vec<bool>, view_mode: ViewMode) -> Self {
+        let reviewed_by_file = if reviewed_by_file.len() == file_count {
+            reviewed_by_file
+        } else {
+            vec![false; file_count]
+        };
+        let reviewed_count = reviewed_by_file
+            .iter()
+            .filter(|reviewed| **reviewed)
+            .count();
+
+        Self {
+            file_index: 0,
+            scroll_offset: 0,
+            pane_offsets_by_file: vec![PaneOffsets::default(); file_count],
+            hunk_anchor_by_file: vec![None; file_count],
+            review: ReviewState {
+                reviewed_by_file,
+                changed_since_review_by_file: vec![false; file_count],
+                reviewed_count,
+            },
+            input_mode: InputMode::Normal,
+            search: SearchState::default(),
+            focused_hunk_lines: None,
+            prefs: ViewPrefs {
+                view_mode,
+                ..ViewPrefs::default()
+            },
+            drag_target: None,
+            expanded_folds_by_file: vec![HashSet::new(); file_count],
+            collapsed_dirs: HashSet::new(),
+            notice: None,
+            modal: Modal::None,
+            log_entries: VecDeque::new(),
+            session_start: Instant::now(),
+            caches: Caches::default(),
+        }
+    }
+
+    /// Rebuild state for a fresh set of file views (watch mode / manual
+    /// refresh), preserving the previous position where possible: the current
+    /// file is matched by path, scroll is carried over (clamped on next draw),
+    /// and the active search query is re-applied against the new content.
+    pub(crate) fn rebuilt(
+        previous: &AppState,
+        files: &[DiffFileView],
+        reviewed_by_file: Vec<bool>,
+        previous_path: Option<&str>,
+    ) -> Self {
+        let mut state = Self::new(files.len(), reviewed_by_file, previous.prefs.view_mode);
+        state.prefs = previous.prefs.clone();
+        state.collapsed_dirs = previous.collapsed_dirs.clone();
+        state.log_entries = previous.log_entries.clone();
+        state.session_start = previous.session_start;
+        if files.is_empty() {
+            return state;
+        }
+
+        if let Some(path) = previous_path
+            && let Some(index) = files
+                .iter()
+                .position(|file| file.descriptor.display_path == path)
+        {
+            state.file_index = index;
+            state.scroll_offset = previous.scroll_offset;
+        } else {
+            state.scroll_to_first_change(files);
+        }
+
+        state.search.query = previous.search.query.clone();
+        state.refresh_search_matches_for_current_file(files);
+        state
+    }
+
+    pub(crate) fn current_offsets(&self) -> PaneOffsets {
+        self.pane_offsets_by_file[self.file_index]
+    }
+
+    pub(crate) fn set_current_offsets(&mut self, pane_offsets: PaneOffsets) {
+        self.pane_offsets_by_file[self.file_index] = pane_offsets;
+    }
+
+    pub(crate) fn reviewed_count(&self) -> usize {
+        self.review.reviewed_count
+    }
+
+    pub(crate) fn is_current_file_reviewed(&self) -> bool {
+        self.review.reviewed_by_file[self.file_index]
+    }
+
+    pub(crate) fn toggle_current_file_reviewed(&mut self) -> bool {
+        let reviewed = &mut self.review.reviewed_by_file[self.file_index];
+        if *reviewed {
+            *reviewed = false;
+            self.review.reviewed_count = self.review.reviewed_count.saturating_sub(1);
+        } else {
+            *reviewed = true;
+            self.review.reviewed_count = self.review.reviewed_count.saturating_add(1);
+        }
+
+        *reviewed
+    }
+
+    /// Switch between side-by-side and unified views. Row indexes differ
+    /// between modes, so hunk focus and search matches are recomputed.
+    pub(crate) fn toggle_view_mode(&mut self, files: &[DiffFileView]) {
+        self.prefs.view_mode = match self.prefs.view_mode {
+            ViewMode::SideBySide => ViewMode::Unified,
+            ViewMode::Unified => ViewMode::SideBySide,
+        };
+        self.focused_hunk_lines = None;
+        for anchor in &mut self.hunk_anchor_by_file {
+            *anchor = None;
+        }
+        if !files.is_empty() {
+            self.refresh_search_matches_for_current_file(files);
+        }
+    }
+
+    pub(crate) fn reviewed_flags(&self) -> &[bool] {
+        &self.review.reviewed_by_file
+    }
+
+    pub(crate) fn changed_since_review_flags(&self) -> &[bool] {
+        &self.review.changed_since_review_by_file
+    }
+
+    pub(crate) fn set_changed_since_review(&mut self, flags: Vec<bool>) {
+        if flags.len() == self.review.reviewed_by_file.len() {
+            self.review.changed_since_review_by_file = flags;
+        }
+    }
+
+    /// Append a session-timestamped entry to the event log (ring buffer).
+    pub(crate) fn push_log(&mut self, message: impl Into<String>) {
+        let elapsed = self.session_start.elapsed().as_secs();
+        let entry = format!(
+            "[{:02}:{:02}] {}",
+            elapsed / 60,
+            elapsed % 60,
+            message.into()
+        );
+        self.log_entries.push_back(entry);
+        while self.log_entries.len() > LOG_CAPACITY {
+            self.log_entries.pop_front();
+        }
+    }
+
+    pub(crate) fn log_entries(&self) -> &VecDeque<String> {
+        &self.log_entries
+    }
+
+    /// Body rows consumed by the log panel when visible.
+    pub(crate) fn log_rows(&self) -> usize {
+        if self.prefs.show_log {
+            LOG_PANEL_ROWS
+        } else {
+            0
+        }
+    }
+
+    /// The applied search query (empty when none), for render-time match
+    /// highlighting.
+    pub(crate) fn active_search_query(&self) -> &str {
+        &self.search.query
+    }
+
+    pub(crate) fn toggle_file_tree(&mut self) {
+        self.prefs.show_file_tree = !self.prefs.show_file_tree;
+    }
+
+    pub(crate) fn open_commit_overlay(&mut self, items: Vec<CommitListItem>) {
+        if items.is_empty() {
+            return;
+        }
+        self.modal = Modal::Commits(CommitOverlayState { items, selected: 0 });
+    }
+
+    /// Overlay items and selected index, for rendering.
+    pub(crate) fn commit_overlay_view(&self) -> Option<(&[CommitListItem], usize)> {
+        match &self.modal {
+            Modal::Commits(overlay) => Some((overlay.items.as_slice(), overlay.selected)),
+            _ => None,
+        }
+    }
+
+    /// Whether the help overlay is currently captured.
+    pub(crate) fn is_help_visible(&self) -> bool {
+        matches!(self.modal, Modal::Help)
+    }
+
+    /// Clear hunk focus and the current file's hunk anchor — every scroll or
+    /// file move leaves the highlighted hunk, so navigation re-derives it.
+    fn clear_hunk_focus(&mut self) {
+        self.focused_hunk_lines = None;
+        self.hunk_anchor_by_file[self.file_index] = None;
+    }
+
+    /// Display rows for the current file, memoized — scroll math, hunk
+    /// navigation, mouse handling, and the renderer can each request these
+    /// several times per keypress, and a rebuild is O(file lines). Shared via
+    /// `Rc` so a cache hit is a refcount bump, not a clone of the row vector.
+    pub(crate) fn current_display_rows(
+        &self,
+        files: &[DiffFileView],
+    ) -> Rc<Vec<crate::fold::BodyRow>> {
+        let key = (
+            self.file_index,
+            self.prefs.view_mode,
+            self.prefs.fold_unchanged,
+            self.caches.folds_generation,
+        );
+        if let Some((cached_key, rows)) = self.caches.display_rows_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return Rc::clone(rows);
+        }
+        let rows = Rc::new(build_display_rows(
+            &files[self.file_index],
+            self.prefs.view_mode,
+            self.prefs.fold_unchanged,
+            &self.expanded_folds_by_file[self.file_index],
+        ));
+        *self.caches.display_rows_cache.borrow_mut() = Some((key, Rc::clone(&rows)));
+        rows
+    }
+
+    /// Expand a single fold (by its first hidden raw line) in the current file.
+    pub(crate) fn expand_fold(&mut self, first: usize) {
+        self.expanded_folds_by_file[self.file_index].insert(first);
+        self.caches.folds_generation += 1;
+    }
+
+    /// Expand the first fold visible in the viewport, keeping the view
+    /// anchored where it was.
+    pub(crate) fn expand_first_visible_fold(&mut self, files: &[DiffFileView], rows: u16) {
+        if files.is_empty() {
+            return;
+        }
+        let display_rows = self.current_display_rows(files);
+        let body = get_body_line_count(rows as usize);
+        let target = display_rows
+            .iter()
+            .skip(self.scroll_offset)
+            .take(body)
+            .find_map(|row| match row {
+                crate::fold::BodyRow::Fold { first, .. } => Some(*first),
+                crate::fold::BodyRow::Line(_) => None,
+            });
+        if let Some(first) = target {
+            let anchor = raw_line_at(&display_rows, self.scroll_offset);
+            self.expand_fold(first);
+            let new_rows = self.current_display_rows(files);
+            self.scroll_offset = display_row_for_line(&new_rows, anchor);
+        }
+    }
+
+    /// 1-based head-file line number at the top of the viewport, for jumping
+    /// into an editor. Deleted rows resolve to the nearest head line.
+    pub(crate) fn current_editor_line(&self, files: &[DiffFileView]) -> LineNumber {
+        if files.is_empty() {
+            return LineNumber::from_one_based(1);
+        }
+        let display_rows = self.current_display_rows(files);
+        let raw = raw_line_at(&display_rows, self.scroll_offset);
+        let file = &files[self.file_index];
+        let rows = file.rows_for_mode(self.prefs.view_mode);
+        rows.get(raw)
+            .and_then(|row| row.right_index)
+            .or_else(|| {
+                rows[raw.min(rows.len().saturating_sub(1))..]
+                    .iter()
+                    .find_map(|row| row.right_index)
+            })
+            .map(LineNumber::from_row_index)
+            .unwrap_or(LineNumber::from_one_based(1))
+    }
+
+    /// Toggle folding of unchanged regions, re-anchoring the scroll position
+    /// so the same content stays in view.
+    pub(crate) fn toggle_folds(&mut self, files: &[DiffFileView]) {
+        if files.is_empty() {
+            self.prefs.fold_unchanged = !self.prefs.fold_unchanged;
+            return;
+        }
+        let old_rows = self.current_display_rows(files);
+        let anchor = raw_line_at(&old_rows, self.scroll_offset);
+        self.prefs.fold_unchanged = !self.prefs.fold_unchanged;
+        for expanded in &mut self.expanded_folds_by_file {
+            expanded.clear();
+        }
+        self.caches.folds_generation += 1;
+        let new_rows = self.current_display_rows(files);
+        self.scroll_offset = display_row_for_line(&new_rows, anchor);
+    }
+
+    pub(crate) fn adjust_tree_width(&mut self, delta: isize) {
+        self.prefs.tree_width = self.prefs.tree_width.adjusted(delta);
+    }
+
+    pub(crate) fn adjust_split_percent(&mut self, delta: isize) {
+        self.prefs.split_percent = self.prefs.split_percent.adjusted(delta);
+    }
+
+    /// Scroll to the first change of the current file, keeping a few context
+    /// lines above it. Files with no changes (or empty lists) stay at the top.
+    pub(crate) fn scroll_to_first_change(&mut self, files: &[DiffFileView]) {
+        if files.is_empty() {
+            self.scroll_offset = 0;
+            return;
+        }
+        let hunk_starts = build_hunk_start_lines(&files[self.file_index], self.prefs.view_mode);
+        self.scroll_offset = match hunk_starts.first() {
+            Some(start) => {
+                let rows = self.current_display_rows(files);
+                display_row_for_line(&rows, *start).saturating_sub(FILE_SWITCH_CONTEXT_LINES)
+            }
+            None => 0,
+        };
+    }
+
+    /// Jump directly to a file (tree click); resets per-file position state
+    /// the same way sequential file navigation does.
+    pub(crate) fn select_file(&mut self, file_index: usize, files: &[DiffFileView]) {
+        if file_index >= files.len() || file_index == self.file_index {
+            return;
+        }
+        self.file_index = file_index;
+        self.focused_hunk_lines = None;
+        self.hunk_anchor_by_file[file_index] = None;
+        self.pane_offsets_by_file[file_index] = PaneOffsets::default();
+        self.scroll_to_first_change(files);
+        self.refresh_search_matches_for_current_file(files);
+    }
+
+    /// The live go-to-file filter ("" when inactive) — filters the tree.
+    pub(crate) fn goto_filter(&self) -> &str {
+        match &self.input_mode {
+            InputMode::Goto(buffer) => buffer,
+            _ => "",
+        }
+    }
+
+    pub(crate) fn is_goto_input_mode(&self) -> bool {
+        matches!(self.input_mode, InputMode::Goto(_))
+    }
+
+    pub(crate) fn search_status_text(&self) -> String {
+        if let Some(notice) = &self.notice {
+            return notice.clone();
+        }
+        match &self.input_mode {
+            InputMode::Note(buffer) => return format!("note: {buffer}"),
+            InputMode::Goto(buffer) => return format!("goto: {buffer}"),
+            InputMode::Search(buffer) => return format!("search: /{buffer}"),
+            InputMode::Normal => {}
+        }
+
+        if self.search.query.is_empty() {
+            return String::new();
+        }
+
+        match &self.search.matches {
+            None => format!("search: /{} (no matches)", self.search.query),
+            Some(matches) => format!(
+                "search: /{} ({}/{})",
+                self.search.query,
+                matches.current + 1,
+                matches.len()
+            ),
+        }
+    }
+
+    fn refresh_search_matches_for_current_file(&mut self, files: &[DiffFileView]) {
+        if self.search.query.is_empty() {
+            self.search.matches = None;
+            return;
+        }
+
+        let current_file = &files[self.file_index];
+        let indexes =
+            build_search_match_line_indexes(current_file, &self.search.query, self.prefs.view_mode);
+        self.search.matches = SearchMatches::new(indexes, 0);
+    }
+
+    fn jump_to_search_match(&mut self, files: &[DiffFileView], rows: u16, forward: bool) {
+        // Stepping past the last (or before the first) match hops to the next
+        // file containing the query instead of wrapping within this file —
+        // n/N walk the whole diff. Falls back to in-file wrap when no other
+        // file matches.
+        let at_boundary = match &self.search.matches {
+            Some(matches) => matches.at_boundary(forward),
+            None => true,
+        };
+        if at_boundary
+            && !self.search.query.is_empty()
+            && files.len() > 1
+            && let Some((file_index, count)) = self.find_next_file_with_match(files, forward)
+        {
+            self.select_file(file_index, files);
+            // select_file recomputed matches; position at the edge we enter from.
+            let position = if forward { 0 } else { count.saturating_sub(1) };
+            if let Some(matches) = self.search.matches.as_mut() {
+                matches.set_current(position);
+            }
+            self.scroll_to_current_match(files, rows);
+            return;
+        }
+
+        // In-file step (wraps within the file when there is no other match).
+        if let Some(matches) = self.search.matches.as_mut() {
+            matches.step(forward);
+        }
+        self.scroll_to_current_match(files, rows);
+    }
+
+    /// Scroll so the current search match is in view (no-op when none).
+    fn scroll_to_current_match(&mut self, files: &[DiffFileView], rows: u16) {
+        let Some(target_line) = self
+            .search
+            .matches
+            .as_ref()
+            .map(SearchMatches::current_line)
+        else {
+            return;
+        };
+        let display_rows = self.current_display_rows(files);
+        let max_scroll = max_scroll_for_current_file(files, self, rows);
+        self.scroll_offset = display_row_for_line(&display_rows, target_line).min(max_scroll);
+    }
+
+    /// Next file (cyclic, excluding the current one) containing the query;
+    /// returns its index and match count.
+    fn find_next_file_with_match(
+        &self,
+        files: &[DiffFileView],
+        forward: bool,
+    ) -> Option<(usize, usize)> {
+        let file_count = files.len();
+        (1..file_count)
+            .map(|step| {
+                if forward {
+                    (self.file_index + step) % file_count
+                } else {
+                    (self.file_index + file_count - step) % file_count
+                }
+            })
+            .find_map(|index| {
+                let count = build_search_match_line_indexes(
+                    &files[index],
+                    &self.search.query,
+                    self.prefs.view_mode,
+                )
+                .len();
+                (count > 0).then_some((index, count))
+            })
+    }
+
+    fn jump_to_hunk(&mut self, files: &[DiffFileView], rows: u16, forward: bool) {
+        let display_rows = self.current_display_rows(files);
+        let current_anchor = self
+            .focused_hunk_lines
+            .as_ref()
+            .and_then(|lines| {
+                if forward {
+                    lines.iter().max()
+                } else {
+                    lines.iter().min()
+                }
+            })
+            .copied()
+            .or(self.hunk_anchor_by_file[self.file_index])
+            .unwrap_or_else(|| raw_line_at(&display_rows, self.scroll_offset));
+        let hunk_starts = build_hunk_start_lines(&files[self.file_index], self.prefs.view_mode);
+
+        let target = if forward {
+            hunk_starts.iter().find(|&&line| line > current_anchor)
+        } else {
+            hunk_starts
+                .iter()
+                .rev()
+                .find(|&&line| line < current_anchor)
+        };
+
+        if let Some(&line) = target {
+            let max_scroll = max_scroll_for_current_file(files, self, rows);
+            self.scroll_offset = display_row_for_line(&display_rows, line).min(max_scroll);
+            self.focused_hunk_lines = Some(build_hunk_line_range(
+                &files[self.file_index],
+                line,
+                self.prefs.view_mode,
+            ));
+            self.hunk_anchor_by_file[self.file_index] = Some(line);
+            return;
+        }
+
+        // Cross-file wrap: cycle through files until we find the next/prev hunk.
+        let file_count = files.len();
+        if file_count <= 1 {
+            return;
+        }
+
+        for step in 1..file_count {
+            let next_index = if forward {
+                (self.file_index + step) % file_count
+            } else {
+                (self.file_index + file_count - step) % file_count
+            };
+            let next_hunk_starts = build_hunk_start_lines(&files[next_index], self.prefs.view_mode);
+            let wrap_target = if forward {
+                next_hunk_starts.first()
+            } else {
+                next_hunk_starts.last()
+            };
+
+            if let Some(&line) = wrap_target {
+                self.file_index = next_index;
+                self.refresh_search_matches_for_current_file(files);
+                let display_rows = self.current_display_rows(files);
+                let max_scroll = max_scroll_for_current_file(files, self, rows);
+                self.scroll_offset = display_row_for_line(&display_rows, line).min(max_scroll);
+                self.focused_hunk_lines = Some(build_hunk_line_range(
+                    &files[self.file_index],
+                    line,
+                    self.prefs.view_mode,
+                ));
+                self.hunk_anchor_by_file[self.file_index] = Some(line);
+                return;
+            }
+        }
+    }
+
+    fn enter_search_input_mode(&mut self) {
+        self.input_mode = InputMode::Search(String::new());
+    }
+
+    fn exit_search_input_mode(&mut self) {
+        self.input_mode = InputMode::Normal;
+    }
+
+    fn apply_search_input(&mut self, files: &[DiffFileView], rows: u16) {
+        let query = match std::mem::replace(&mut self.input_mode, InputMode::Normal) {
+            InputMode::Search(buffer) => buffer,
+            // Called only from the search-input arm, but stay defensive.
+            other => {
+                self.input_mode = other;
+                return;
+            }
+        };
+        self.search.query = query;
+        self.refresh_search_matches_for_current_file(files);
+
+        let display_rows = self.current_display_rows(files);
+        let anchor_line = raw_line_at(&display_rows, self.scroll_offset);
+        // Start at the first match at or after the current viewport line.
+        let start_index = self.search.matches.as_ref().and_then(|matches| {
+            first_match_index_from_line(&matches.line_indexes, anchor_line, true)
+        });
+        if let Some(start_index) = start_index
+            && let Some(matches) = self.search.matches.as_mut()
+        {
+            matches.set_current(start_index);
+        }
+        self.scroll_to_current_match(files, rows);
+    }
+
+    /// Feed a keypress to the active text-input prompt (search / goto / note).
+    /// Returns `Some(effect)` when a prompt consumed the key (mutating its live
+    /// buffer or committing), `None` in Normal mode so the caller falls through
+    /// to action dispatch.
+    fn handle_input_mode(
+        &mut self,
+        key: KeyEvent,
+        files: &[DiffFileView],
+        rows: u16,
+    ) -> Option<Effect> {
+        if let InputMode::Goto(buffer) = &mut self.input_mode {
+            match key.code {
+                KeyCode::Enter => {
+                    let target = filtered_file_indexes(files, buffer).first().copied();
+                    self.input_mode = InputMode::Normal;
+                    if let Some(file_index) = target {
+                        self.select_file(file_index, files);
+                    }
+                }
+                KeyCode::Esc => self.input_mode = InputMode::Normal,
+                KeyCode::Backspace => {
+                    let _ = buffer.pop();
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buffer.push(ch);
+                }
+                _ => {}
+            }
+            return Some(Effect::None);
+        }
+
+        if let InputMode::Note(buffer) = &mut self.input_mode {
+            match key.code {
+                KeyCode::Enter => {
+                    let text = std::mem::take(buffer);
+                    self.input_mode = InputMode::Normal;
+                    if !text.trim().is_empty() && !files.is_empty() {
+                        let file = &files[self.file_index];
+                        return Some(Effect::AddNote(
+                            file.descriptor.identity_path().to_string(),
+                            self.current_editor_line(files),
+                            text,
+                        ));
+                    }
+                }
+                KeyCode::Esc => self.input_mode = InputMode::Normal,
+                KeyCode::Backspace => {
+                    let _ = buffer.pop();
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buffer.push(ch);
+                }
+                _ => {}
+            }
+            return Some(Effect::None);
+        }
+
+        if let InputMode::Search(buffer) = &mut self.input_mode {
+            match key.code {
+                KeyCode::Backspace => {
+                    let _ = buffer.pop();
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buffer.push(ch);
+                }
+                KeyCode::Enter => self.apply_search_input(files, rows),
+                KeyCode::Esc => self.exit_search_input_mode(),
+                _ => {}
+            }
+            return Some(Effect::None);
+        }
+
+        None
+    }
+
+    /// Apply a resolved [`Action`] to the state, returning the side [`Effect`]
+    /// (if any) for the event loop to carry out. The 30-odd arms are the body
+    /// that used to live inline in `handle_keypress`.
+    fn dispatch_action(&mut self, action: Action, files: &[DiffFileView], rows: u16) -> Effect {
+        match action {
+            Action::Quit => Effect::Quit,
+            Action::PreviousFile => {
+                if move_file(-1, files, self) {
+                    self.refresh_search_matches_for_current_file(files);
+                }
+                Effect::None
+            }
+            Action::NextFile => {
+                if move_file(1, files, self) {
+                    self.refresh_search_matches_for_current_file(files);
+                }
+                Effect::None
+            }
+            Action::ScrollUp => {
+                move_scroll(-1, files, self, rows);
+                Effect::None
+            }
+            Action::ScrollDown => {
+                move_scroll(1, files, self, rows);
+                Effect::None
+            }
+            Action::PageUp => {
+                let page_size = get_body_line_count(rows as usize).max(1) as isize;
+                move_scroll(-page_size, files, self, rows);
+                Effect::None
+            }
+            Action::PageDown => {
+                let page_size = get_body_line_count(rows as usize).max(1) as isize;
+                move_scroll(page_size, files, self, rows);
+                Effect::None
+            }
+            Action::Top => {
+                scroll_to_top(self);
+                Effect::None
+            }
+            Action::Bottom => {
+                scroll_to_bottom(files, self, rows);
+                Effect::None
+            }
+            Action::Search => {
+                self.enter_search_input_mode();
+                Effect::None
+            }
+            Action::NextMatch => {
+                self.jump_to_search_match(files, rows, true);
+                Effect::None
+            }
+            Action::PreviousMatch => {
+                self.jump_to_search_match(files, rows, false);
+                Effect::None
+            }
+            Action::NextHunk => {
+                self.jump_to_hunk(files, rows, true);
+                Effect::None
+            }
+            Action::PreviousHunk => {
+                self.jump_to_hunk(files, rows, false);
+                Effect::None
+            }
+            Action::ToggleReviewed => {
+                let toggled_index = self.file_index;
+                let reviewed = self.toggle_current_file_reviewed();
+                self.push_log(format!(
+                    "{} {}",
+                    if reviewed { "reviewed" } else { "unreviewed" },
+                    files[toggled_index].descriptor.display_path
+                ));
+                // Marking reviewed advances to the next unreviewed file so a
+                // review session is a single-key loop; un-marking stays put.
+                if reviewed {
+                    let file_count = files.len();
+                    let next_unreviewed = (1..file_count)
+                        .map(|step| (toggled_index + step) % file_count)
+                        .find(|index| !self.review.reviewed_by_file[*index]);
+                    if let Some(next_index) = next_unreviewed {
+                        self.select_file(next_index, files);
+                    }
+                }
+                Effect::ReviewToggled(toggled_index, reviewed)
+            }
+            Action::Refresh => Effect::Refresh,
+            Action::ToggleView => {
+                self.toggle_view_mode(files);
+                Effect::None
+            }
+            Action::ToggleTree => {
+                self.toggle_file_tree();
+                Effect::None
+            }
+            Action::ToggleFolds => {
+                self.toggle_folds(files);
+                Effect::None
+            }
+            Action::OpenEditor => {
+                let file = &files[self.file_index];
+                let path = file
+                    .descriptor
+                    .head_path
+                    .clone()
+                    .unwrap_or_else(|| file.descriptor.display_path.clone());
+                Effect::OpenEditor(path, self.current_editor_line(files))
+            }
+            Action::CopyPath => {
+                Effect::CopyPath(files[self.file_index].descriptor.display_path.clone())
+            }
+            Action::GotoFile => {
+                self.input_mode = InputMode::Goto(String::new());
+                Effect::None
+            }
+            Action::Help => {
+                self.modal = Modal::Help;
+                Effect::None
+            }
+            Action::ExpandFold => {
+                self.expand_first_visible_fold(files, rows);
+                Effect::None
+            }
+            Action::TreeNarrower => {
+                self.adjust_tree_width(-2);
+                Effect::None
+            }
+            Action::TreeWider => {
+                self.adjust_tree_width(2);
+                Effect::None
+            }
+            Action::SplitLeft => {
+                self.adjust_split_percent(-5);
+                Effect::None
+            }
+            Action::SplitRight => {
+                self.adjust_split_percent(5);
+                Effect::None
+            }
+            Action::ToggleLog => {
+                self.prefs.show_log = !self.prefs.show_log;
+                Effect::None
+            }
+            Action::AddNote => {
+                self.input_mode = InputMode::Note(String::new());
+                Effect::None
+            }
+            Action::ExportNotes => Effect::ExportNotes,
+            Action::BrowseCommits => Effect::BrowseCommits,
+        }
+    }
+}
+
+fn max_scroll_for_current_file(files: &[DiffFileView], app: &AppState, rows: u16) -> usize {
+    let display_rows = app.current_display_rows(files);
+    let body_line_count = get_body_line_count(rows as usize)
+        .saturating_sub(app.log_rows())
+        .max(1);
+    display_rows.len().saturating_sub(body_line_count)
+}
+
+fn move_file(delta: isize, files: &[DiffFileView], app: &mut AppState) -> bool {
+    let max_index = files.len().saturating_sub(1) as isize;
+    let next_index = (app.file_index as isize + delta).clamp(0, max_index) as usize;
+    if next_index != app.file_index {
+        app.file_index = next_index;
+        app.clear_hunk_focus();
+        app.pane_offsets_by_file[app.file_index] = PaneOffsets::default();
+        app.scroll_to_first_change(files);
+        return true;
+    }
+
+    false
+}
+
+fn move_scroll(delta: isize, files: &[DiffFileView], app: &mut AppState, rows: u16) {
+    let max_scroll = max_scroll_for_current_file(files, app, rows);
+    let previous_offset = app.scroll_offset;
+    let next_offset = (app.scroll_offset as isize + delta).clamp(0, max_scroll as isize) as usize;
+    app.scroll_offset = next_offset;
+    if next_offset != previous_offset {
+        app.clear_hunk_focus();
+    }
+}
+
+fn scroll_to_top(app: &mut AppState) {
+    if app.scroll_offset != 0 {
+        app.scroll_offset = 0;
+        app.clear_hunk_focus();
+    }
+}
+
+fn scroll_to_bottom(files: &[DiffFileView], app: &mut AppState, rows: u16) {
+    let next_offset = max_scroll_for_current_file(files, app, rows);
+    if next_offset != app.scroll_offset {
+        app.scroll_offset = next_offset;
+        app.clear_hunk_focus();
+    }
+}
+
+fn move_horizontal(
+    pane: PaneSide,
+    delta: isize,
+    files: &[DiffFileView],
+    app: &mut AppState,
+    columns: u16,
+    rows: u16,
+) {
+    let current_file = &files[app.file_index];
+    let max_lines = get_visible_line_count(current_file, app.prefs.view_mode);
+    let layout = create_layout_for_mode(
+        app.prefs.view_mode,
+        columns,
+        rows,
+        max_lines,
+        app.prefs.show_file_tree,
+        app.prefs.tree_width.get(),
+        app.prefs.split_percent.get(),
+    );
+    let max_offsets = get_max_pane_offsets_for_mode(app.prefs.view_mode, current_file, &layout);
+    let current_offsets = &mut app.pane_offsets_by_file[app.file_index];
+    let pane = if app.prefs.view_mode == ViewMode::Unified {
+        PaneSide::Left
+    } else {
+        pane
+    };
+
+    match pane {
+        PaneSide::Left => {
+            current_offsets.left = (current_offsets.left as isize + delta)
+                .clamp(0, max_offsets.left as isize) as usize;
+        }
+        PaneSide::Right => {
+            current_offsets.right = (current_offsets.right as isize + delta)
+                .clamp(0, max_offsets.right as isize) as usize;
+        }
+    }
+}
+
+fn build_hunk_line_range(
+    file: &DiffFileView,
+    hunk_start: usize,
+    view_mode: ViewMode,
+) -> HashSet<usize> {
+    let mut range = HashSet::new();
+
+    if view_mode == ViewMode::Unified {
+        let mut line = hunk_start;
+        while let Some(row) = file.unified_rows.get(line) {
+            if row.kind == UnifiedRowKind::Context {
+                break;
+            }
+            range.insert(line);
+            line += 1;
+        }
+        return range;
+    }
+
+    let max_lines = file.left_lines.len().max(file.right_lines.len());
+    let mut line = hunk_start;
+    while line < max_lines {
+        let is_changed = file.left_deleted_line_indexes.contains(&line)
+            || file.right_added_line_indexes.contains(&line);
+        if !is_changed {
+            break;
+        }
+        range.insert(line);
+        line += 1;
+    }
+    range
+}
+
+fn build_search_match_line_indexes(
+    file: &DiffFileView,
+    query: &str,
+    view_mode: ViewMode,
+) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    if view_mode == ViewMode::Unified {
+        return file
+            .unified_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| unified_row_text(file, row).is_some_and(|text| text.contains(query)))
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    let max_lines = file.left_lines.len().max(file.right_lines.len());
+    let mut match_indexes = Vec::new();
+    for line_index in 0..max_lines {
+        let left_matches = file
+            .left_lines
+            .get(line_index)
+            .is_some_and(|line| line.contains(query));
+        let right_matches = file
+            .right_lines
+            .get(line_index)
+            .is_some_and(|line| line.contains(query));
+
+        if left_matches || right_matches {
+            match_indexes.push(line_index);
+        }
+    }
+
+    match_indexes
+}
+
+fn first_match_index_from_line(
+    matches: &[usize],
+    line_index: usize,
+    forward: bool,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+
+    if forward {
+        matches
+            .iter()
+            .position(|match_line| *match_line >= line_index)
+            .or(Some(0))
+    } else {
+        matches
+            .iter()
+            .rposition(|match_line| *match_line <= line_index)
+            .or(Some(matches.len().saturating_sub(1)))
+    }
+}
+
+fn next_match_index(
+    match_count: usize,
+    current_match_index: Option<usize>,
+    forward: bool,
+) -> Option<usize> {
+    if match_count == 0 {
+        return None;
+    }
+
+    match current_match_index {
+        Some(current_index) => {
+            if forward {
+                Some((current_index + 1) % match_count)
+            } else {
+                Some((current_index + match_count - 1) % match_count)
+            }
+        }
+        None => {
+            if forward {
+                Some(0)
+            } else {
+                Some(match_count - 1)
+            }
+        }
+    }
+}
+
+pub(crate) fn handle_keypress(
+    key: KeyEvent,
+    files: &[DiffFileView],
+    app: &mut AppState,
+    rows: u16,
+    keybindings: &KeyBindings,
+) -> Effect {
+    app.notice = None;
+
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+    {
+        return Effect::Quit;
+    }
+
+    if matches!(app.modal, Modal::Help) {
+        // Any key dismisses the help overlay (quit still quits).
+        app.modal = Modal::None;
+        if matches!(keybindings.action_for_key(key), Some(Action::Quit)) {
+            return Effect::Quit;
+        }
+        return Effect::None;
+    }
+
+    if let Modal::Commits(overlay) = &mut app.modal {
+        // Modal: navigation moves the highlight, Enter applies, Esc or the
+        // browse key closes; every other key is inert.
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                overlay.selected = overlay.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let last_index = overlay.items.len().saturating_sub(1);
+                overlay.selected = overlay.selected.saturating_add(1).min(last_index);
+            }
+            KeyCode::Enter => {
+                let picked = overlay.items.get(overlay.selected).cloned();
+                app.modal = Modal::None;
+                return match picked {
+                    Some(item) => Effect::PickCommit(item),
+                    None => Effect::None,
+                };
+            }
+            KeyCode::Esc => {
+                app.modal = Modal::None;
+            }
+            _ => {
+                if matches!(keybindings.action_for_key(key), Some(Action::BrowseCommits)) {
+                    app.modal = Modal::None;
+                }
+            }
+        }
+        return Effect::None;
+    }
+
+    if let Some(effect) = app.handle_input_mode(key, files, rows) {
+        return effect;
+    }
+
+    if files.is_empty() {
+        return match keybindings.action_for_key(key) {
+            Some(Action::Quit) => Effect::Quit,
+            Some(Action::Refresh) => Effect::Refresh,
+            _ => Effect::None,
+        };
+    }
+
+    match keybindings.action_for_key(key) {
+        Some(action) => app.dispatch_action(action, files, rows),
+        None => Effect::None,
+    }
+}
+
+pub(crate) fn handle_mouse(
+    mouse: MouseEvent,
+    files: &[DiffFileView],
+    app: &mut AppState,
+    columns: u16,
+    rows: u16,
+) {
+    if files.is_empty() {
+        return;
+    }
+
+    let current_file = &files[app.file_index];
+    let max_lines = get_visible_line_count(current_file, app.prefs.view_mode);
+    let layout = create_layout_for_mode(
+        app.prefs.view_mode,
+        columns,
+        rows,
+        max_lines,
+        app.prefs.show_file_tree,
+        app.prefs.tree_width.get(),
+        app.prefs.split_percent.get(),
+    );
+
+    let row = mouse.row as usize;
+    let column = mouse.column as usize;
+
+    // Divider dragging works even when the pointer strays out of the body.
+    match mouse.kind {
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.drag_target = None;
+        }
+        MouseEventKind::Drag(MouseButton::Left) => match app.drag_target {
+            Some(DragTarget::TreeDivider) => {
+                app.prefs.tree_width = TreeWidth::new(column);
+                return;
+            }
+            Some(DragTarget::PaneDivider) => {
+                let body_start = layout.left_pane_start_column;
+                let body_width = layout.columns.saturating_sub(body_start).max(1);
+                let relative = column.saturating_sub(body_start);
+                app.prefs.split_percent = SplitPercent::new(relative * 100 / body_width);
+                return;
+            }
+            None => {}
+        },
+        MouseEventKind::Down(MouseButton::Left)
+            if row >= layout.body_start_row && row <= layout.body_end_row =>
+        {
+            // Grab a divider: the tree separator column, or the pane
+            // separator gap in side-by-side view.
+            if layout.tree_width > 0 && column == layout.tree_width {
+                app.drag_target = Some(DragTarget::TreeDivider);
+                return;
+            }
+            if app.prefs.view_mode == ViewMode::SideBySide
+                && column > layout.left_pane_end_column
+                && column < layout.right_pane_start_column
+            {
+                app.drag_target = Some(DragTarget::PaneDivider);
+                return;
+            }
+        }
+        _ => {}
+    }
+
+    if row < layout.body_start_row || row > layout.body_end_row {
+        return;
+    }
+
+    // Click in the tree column selects that file.
+    if layout.tree_width > 0
+        && column < layout.tree_width
+        && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+    {
+        let tree_rows = build_tree_rows_collapsed(files, app.goto_filter(), &app.collapsed_dirs);
+        let selected_row = tree_row_for_file(&tree_rows, app.file_index).unwrap_or(0);
+        let tree_scroll =
+            tree_scroll_for_selection(selected_row, tree_rows.len(), layout.body_line_count);
+        let clicked_row = tree_scroll + (row - layout.body_start_row);
+        match tree_rows.get(clicked_row) {
+            Some(TreeRow::File { file_index }) => app.select_file(*file_index, files),
+            // Click a directory header to collapse/expand its files.
+            Some(TreeRow::Directory { path }) if !app.collapsed_dirs.remove(path) => {
+                app.collapsed_dirs.insert(path.clone());
+            }
+            Some(TreeRow::Directory { .. }) => {}
+            None => {}
+        }
+        return;
+    }
+
+    // Click on a fold marker expands that fold.
+    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        let display_rows = app.current_display_rows(files);
+        let clicked = app.scroll_offset + (row - layout.body_start_row);
+        if let Some(crate::fold::BodyRow::Fold { first, .. }) = display_rows.get(clicked) {
+            app.expand_fold(*first);
+            return;
+        }
+    }
+
+    let hovered_pane = get_pane_for_column_in_mode(app.prefs.view_mode, column, &layout);
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                if let Some(pane) = hovered_pane {
+                    move_horizontal(
+                        pane,
+                        -(MOUSE_WHEEL_HORIZONTAL_COLUMNS as isize),
+                        files,
+                        app,
+                        columns,
+                        rows,
+                    );
+                }
+            } else {
+                move_scroll(-(MOUSE_WHEEL_SCROLL_LINES as isize), files, app, rows);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                if let Some(pane) = hovered_pane {
+                    move_horizontal(
+                        pane,
+                        MOUSE_WHEEL_HORIZONTAL_COLUMNS as isize,
+                        files,
+                        app,
+                        columns,
+                        rows,
+                    );
+                }
+            } else {
+                move_scroll(MOUSE_WHEEL_SCROLL_LINES as isize, files, app, rows);
+            }
+        }
+        MouseEventKind::ScrollLeft => {
+            if let Some(pane) = hovered_pane {
+                move_horizontal(
+                    pane,
+                    -(MOUSE_WHEEL_HORIZONTAL_COLUMNS as isize),
+                    files,
+                    app,
+                    columns,
+                    rows,
+                );
+            }
+        }
+        MouseEventKind::ScrollRight => {
+            if let Some(pane) = hovered_pane {
+                move_horizontal(
+                    pane,
+                    MOUSE_WHEEL_HORIZONTAL_COLUMNS as isize,
+                    files,
+                    app,
+                    columns,
+                    rows,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppState, build_search_match_line_indexes, next_match_index};
+    use crate::model::{
+        DiffFileDescriptor, DiffFileView, FileContentSource, PaneOffsets, ViewMode,
+    };
+    use std::collections::HashSet;
+
+    fn aligned_rows_for_test(
+        left_len: usize,
+        right_len: usize,
+        left_deleted: &std::collections::HashSet<usize>,
+        right_added: &std::collections::HashSet<usize>,
+    ) -> Vec<crate::model::UnifiedRow> {
+        use crate::model::{UnifiedRow, UnifiedRowKind};
+        // Test fixtures pair lines by index, so row i shows left[i] / right[i]
+        // and is Changed when either side marks index i.
+        (0..left_len.max(right_len))
+            .map(|index| UnifiedRow {
+                kind: if left_deleted.contains(&index) || right_added.contains(&index) {
+                    UnifiedRowKind::Changed
+                } else {
+                    UnifiedRowKind::Context
+                },
+                left_index: (index < left_len).then_some(index),
+                right_index: (index < right_len).then_some(index),
+            })
+            .collect()
+    }
+
+    fn create_test_file(left_lines: &[&str], right_lines: &[&str]) -> DiffFileView {
+        DiffFileView {
+            descriptor: DiffFileDescriptor {
+                raw_status: "M".to_string(),
+                display_path: "src/main.rs".to_string(),
+                base_path: Some("src/main.rs".to_string()),
+                head_path: Some("src/main.rs".to_string()),
+                base_source: FileContentSource::Commit,
+                head_source: FileContentSource::Commit,
+            },
+            review_key: "key".to_string(),
+            left_lines: left_lines.iter().map(|line| line.to_string()).collect(),
+            right_lines: right_lines.iter().map(|line| line.to_string()).collect(),
+            left_language: Some("rust".to_string()),
+            right_language: Some("rust".to_string()),
+            left_deleted_line_indexes: HashSet::new(),
+            right_added_line_indexes: HashSet::new(),
+            left_max_content_length: 0,
+            right_max_content_length: 0,
+            unified_rows: Vec::new(),
+            aligned_rows: aligned_rows_for_test(
+                left_lines.len(),
+                right_lines.len(),
+                &HashSet::new(),
+                &HashSet::new(),
+            ),
+            left_line_emphasis: std::collections::HashMap::new(),
+            right_line_emphasis: std::collections::HashMap::new(),
+        }
+    }
+
+    fn create_test_file_with_hunks(
+        left_lines: &[&str],
+        right_lines: &[&str],
+        left_deleted: &[usize],
+        right_added: &[usize],
+    ) -> DiffFileView {
+        let mut file = create_test_file(left_lines, right_lines);
+        file.left_deleted_line_indexes = left_deleted.iter().copied().collect();
+        file.right_added_line_indexes = right_added.iter().copied().collect();
+        file.aligned_rows = aligned_rows_for_test(
+            file.left_lines.len(),
+            file.right_lines.len(),
+            &file.left_deleted_line_indexes,
+            &file.right_added_line_indexes,
+        );
+        file
+    }
+
+    #[test]
+    fn search_matches_include_left_and_right_panes() {
+        let file = create_test_file(
+            &["alpha", "left-hit", "gamma"],
+            &["one", "two", "right-hit"],
+        );
+
+        let left_matches = build_search_match_line_indexes(&file, "left", ViewMode::SideBySide);
+        let right_matches = build_search_match_line_indexes(&file, "right", ViewMode::SideBySide);
+
+        assert_eq!(left_matches, vec![1]);
+        assert_eq!(right_matches, vec![2]);
+    }
+
+    #[test]
+    fn next_match_index_wraps_both_directions() {
+        assert_eq!(next_match_index(3, Some(2), true), Some(0));
+        assert_eq!(next_match_index(3, Some(0), false), Some(2));
+        assert_eq!(next_match_index(3, None, true), Some(0));
+        assert_eq!(next_match_index(3, None, false), Some(2));
+    }
+
+    #[test]
+    fn reviewed_toggle_updates_reviewed_count() {
+        let mut app = AppState {
+            file_index: 1,
+            scroll_offset: 0,
+            pane_offsets_by_file: vec![PaneOffsets::default(), PaneOffsets::default()],
+            hunk_anchor_by_file: vec![None, None],
+            review: super::ReviewState {
+                reviewed_by_file: vec![false, false],
+                changed_since_review_by_file: vec![false, false],
+                reviewed_count: 0,
+            },
+            input_mode: super::InputMode::Normal,
+            search: super::SearchState::default(),
+            focused_hunk_lines: None,
+            prefs: super::ViewPrefs {
+                view_mode: ViewMode::SideBySide,
+                show_file_tree: false,
+                fold_unchanged: true,
+                tree_width: crate::render::TreeWidth::default(),
+                split_percent: crate::render::SplitPercent::default(),
+                show_log: false,
+            },
+            drag_target: None,
+            expanded_folds_by_file: vec![HashSet::new(), HashSet::new()],
+            collapsed_dirs: HashSet::new(),
+            notice: None,
+            modal: super::Modal::None,
+            log_entries: std::collections::VecDeque::new(),
+            session_start: std::time::Instant::now(),
+            caches: super::Caches::default(),
+        };
+
+        let first = app.toggle_current_file_reviewed();
+        let second = app.toggle_current_file_reviewed();
+
+        assert!(first);
+        assert!(!second);
+        assert_eq!(app.reviewed_count(), 0);
+    }
+
+    fn with_unified_rows(mut file: DiffFileView) -> DiffFileView {
+        use crate::model::{UnifiedRow, UnifiedRowKind};
+        // context(0,0), deleted(1), added(1), context(2,2)
+        file.unified_rows = vec![
+            UnifiedRow {
+                kind: UnifiedRowKind::Context,
+                left_index: Some(0),
+                right_index: Some(0),
+            },
+            UnifiedRow {
+                kind: UnifiedRowKind::Deleted,
+                left_index: Some(1),
+                right_index: None,
+            },
+            UnifiedRow {
+                kind: UnifiedRowKind::Added,
+                left_index: None,
+                right_index: Some(1),
+            },
+            UnifiedRow {
+                kind: UnifiedRowKind::Context,
+                left_index: Some(2),
+                right_index: Some(2),
+            },
+        ];
+        file
+    }
+
+    #[test]
+    fn unified_search_matches_displayed_row_text() {
+        let file = with_unified_rows(create_test_file(
+            &["alpha", "old-line", "tail"],
+            &["alpha", "new-line", "tail"],
+        ));
+
+        // Deleted row shows base text, added row shows head text.
+        assert_eq!(
+            build_search_match_line_indexes(&file, "old-line", ViewMode::Unified),
+            vec![1]
+        );
+        assert_eq!(
+            build_search_match_line_indexes(&file, "new-line", ViewMode::Unified),
+            vec![2]
+        );
+        assert_eq!(
+            build_search_match_line_indexes(&file, "alpha", ViewMode::Unified),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn search_wraps_to_next_file_with_match() {
+        let mut first = create_test_file(&["needle here"], &["needle here"]);
+        first.descriptor.display_path = "a.rs".to_string();
+        let mut second = create_test_file(&["nothing"], &["nothing"]);
+        second.descriptor.display_path = "b.rs".to_string();
+        let mut third = create_test_file(&["also needle"], &["also needle"]);
+        third.descriptor.display_path = "c.rs".to_string();
+        let files = vec![first, second, third];
+
+        let mut app = AppState::new(3, vec![false; 3], ViewMode::SideBySide);
+        app.search.query = "needle".to_string();
+        app.refresh_search_matches_for_current_file(&files);
+        // refresh leaves the cursor at the single match (current == 0).
+        assert_eq!(app.search.matches.as_ref().unwrap().len(), 1);
+        assert_eq!(app.search.matches.as_ref().unwrap().current, 0);
+
+        // n at the last match of file 0 hops over file 1 to file 2.
+        app.jump_to_search_match(&files, 40, true);
+        assert_eq!(app.file_index, 2);
+        assert_eq!(app.search.matches.as_ref().unwrap().current, 0);
+
+        // N at the first match hops backwards to file 0.
+        app.jump_to_search_match(&files, 40, false);
+        assert_eq!(app.file_index, 0);
+    }
+
+    #[test]
+    fn unified_hunk_navigation_targets_changed_rows() {
+        let files = vec![with_unified_rows(create_test_file(
+            &["alpha", "old-line", "tail"],
+            &["alpha", "new-line", "tail"],
+        ))];
+        let mut app = AppState::new(1, vec![false], ViewMode::Unified);
+
+        app.jump_to_hunk(&files, 40, true);
+
+        // Hunk starts at row 1 (first non-context) and spans rows 1-2.
+        let focused = app.focused_hunk_lines.expect("hunk should be focused");
+        assert!(focused.contains(&1));
+        assert!(focused.contains(&2));
+        assert!(!focused.contains(&0));
+        assert!(!focused.contains(&3));
+    }
+
+    #[test]
+    fn file_switch_focuses_first_change_with_context() {
+        // Change at line 10 of the second file; switching there should land
+        // 3 lines above it, not at the top.
+        let lines: Vec<String> = (0..20).map(|i| format!("line-{i}")).collect();
+        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let unchanged = create_test_file(&["a"], &["a"]);
+        let changed = create_test_file_with_hunks(&line_refs, &line_refs, &[10], &[10]);
+        let files = vec![unchanged, changed];
+
+        let mut app = AppState::new(2, vec![false, false], ViewMode::SideBySide);
+        super::move_file(1, &files, &mut app);
+
+        assert_eq!(app.file_index, 1);
+        // Folding on (default): display rows are [fold(0-6), 7, 8, 9, 10, ...],
+        // so the change at raw line 10 sits at display row 4; minus 3 context.
+        assert_eq!(app.scroll_offset, 1);
+
+        // Folding off: raw line space, change at 10 minus 3 context.
+        let mut app = AppState::new(2, vec![false, false], ViewMode::SideBySide);
+        app.prefs.fold_unchanged = false;
+        super::move_file(1, &files, &mut app);
+        assert_eq!(app.scroll_offset, 7);
+    }
+
+    #[test]
+    fn file_switch_without_changes_stays_at_top() {
+        let files = vec![
+            create_test_file_with_hunks(&["a"], &["A"], &[0], &[0]),
+            create_test_file(&["x", "y"], &["x", "y"]),
+        ];
+
+        let mut app = AppState::new(2, vec![false, false], ViewMode::SideBySide);
+        super::move_file(1, &files, &mut app);
+
+        assert_eq!(app.scroll_offset, 0);
+    }
+
+    #[test]
+    fn review_toggle_advances_to_next_unreviewed_file() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![
+            create_test_file(&["a"], &["a"]),
+            create_test_file(&["b"], &["b"]),
+            create_test_file(&["c"], &["c"]),
+        ];
+        let mut app = AppState::new(3, vec![false, true, false], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('r')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+
+        // File 0 marked reviewed; file 1 already reviewed, so we land on 2.
+        assert!(matches!(outcome, super::Effect::ReviewToggled(0, true)));
+        assert_eq!(app.file_index, 2);
+
+        // Everything reviewed now: marking the last file has nowhere to go.
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('r')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        let _ = outcome;
+        assert_eq!(app.file_index, 2);
+    }
+
+    #[test]
+    fn goto_mode_filters_and_selects_first_match() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let mut alpha = create_test_file(&["a"], &["a"]);
+        alpha.descriptor.display_path = "src/alpha.rs".to_string();
+        let mut beta = create_test_file(&["b"], &["b"]);
+        beta.descriptor.display_path = "src/beta.rs".to_string();
+        let files = vec![alpha, beta];
+
+        let mut app = AppState::new(2, vec![false, false], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('t')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(app.is_goto_input_mode());
+
+        for ch in "beta".chars() {
+            super::handle_keypress(
+                KeyEvent::from(KeyCode::Char(ch)),
+                &files,
+                &mut app,
+                40,
+                &keybindings,
+            );
+        }
+        assert_eq!(app.goto_filter(), "beta");
+
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Enter),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(!app.is_goto_input_mode());
+        assert_eq!(app.file_index, 1);
+    }
+
+    #[test]
+    fn goto_mode_escape_cancels_without_moving() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('t')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Esc),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+
+        assert!(!app.is_goto_input_mode());
+        assert_eq!(app.file_index, 0);
+    }
+
+    #[test]
+    fn toggle_view_mode_flips_and_clears_hunk_focus() {
+        let files = vec![with_unified_rows(create_test_file(
+            &["alpha", "old-line", "tail"],
+            &["alpha", "new-line", "tail"],
+        ))];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.focused_hunk_lines = Some([1].into_iter().collect());
+
+        app.toggle_view_mode(&files);
+
+        assert_eq!(app.prefs.view_mode, ViewMode::Unified);
+        assert!(app.focused_hunk_lines.is_none());
+
+        app.toggle_view_mode(&files);
+        assert_eq!(app.prefs.view_mode, ViewMode::SideBySide);
+    }
+
+    #[test]
+    fn rebuilt_preserves_position_for_matching_path() {
+        let mut first = create_test_file(&["a"], &["A"]);
+        first.descriptor.display_path = "src/first.rs".to_string();
+        let mut second = create_test_file(&["b"], &["B"]);
+        second.descriptor.display_path = "src/second.rs".to_string();
+
+        let mut previous = AppState::new(2, vec![false, false], ViewMode::SideBySide);
+        previous.file_index = 1;
+        previous.scroll_offset = 7;
+
+        // After rebuild the previously-selected file moved to index 0.
+        let mut moved_second = second.clone();
+        moved_second.review_key = "changed".to_string();
+        let new_files = vec![moved_second, first.clone()];
+
+        let state = AppState::rebuilt(
+            &previous,
+            &new_files,
+            vec![false, false],
+            Some("src/second.rs"),
+        );
+
+        assert_eq!(state.file_index, 0);
+        assert_eq!(state.scroll_offset, 7);
+    }
+
+    #[test]
+    fn rebuilt_falls_back_to_first_file_when_path_disappears() {
+        let file = create_test_file(&["a"], &["A"]);
+        let mut previous = AppState::new(3, vec![false, false, false], ViewMode::SideBySide);
+        previous.file_index = 2;
+        previous.scroll_offset = 11;
+
+        let state = AppState::rebuilt(&previous, &[file], vec![false], Some("gone.rs"));
+
+        assert_eq!(state.file_index, 0);
+        assert_eq!(state.scroll_offset, 0);
+    }
+
+    #[test]
+    fn rebuilt_handles_empty_file_list() {
+        let previous = AppState::new(1, vec![false], ViewMode::SideBySide);
+        let state = AppState::rebuilt(&previous, &[], vec![], Some("src/main.rs"));
+
+        assert_eq!(state.file_index, 0);
+        assert_eq!(state.reviewed_count(), 0);
+    }
+
+    fn commit_items(count: usize) -> Vec<super::CommitListItem> {
+        (0..count)
+            .map(|index| {
+                super::CommitListItem::Commit(crate::git::CommitEntry {
+                    short_sha: format!("sha{index}"),
+                    subject: format!("subject {index}"),
+                    relative_time: "now".to_string(),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn commit_overlay_navigation_clamps_and_applies_selection() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        // 'b' requests the overlay; the event loop supplies the items.
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('b')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(matches!(outcome, super::Effect::BrowseCommits));
+
+        app.open_commit_overlay(commit_items(3));
+
+        // k at the top stays clamped at 0.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('k')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.commit_overlay_view().unwrap().1, 0);
+
+        // j / down move; the end is clamped.
+        for _ in 0..5 {
+            super::handle_keypress(
+                KeyEvent::from(KeyCode::Down),
+                &files,
+                &mut app,
+                40,
+                &keybindings,
+            );
+        }
+        assert_eq!(app.commit_overlay_view().unwrap().1, 2);
+
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Up),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.commit_overlay_view().unwrap().1, 1);
+
+        // Enter applies the highlighted entry and closes the overlay.
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Enter),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(app.commit_overlay_view().is_none());
+        match outcome {
+            super::Effect::PickCommit(super::CommitListItem::Commit(entry)) => {
+                assert_eq!(entry.short_sha, "sha1")
+            }
+            other => panic!("expected picked commit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commit_overlay_makes_other_keys_inert_and_closes_on_escape_or_b() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+        app.open_commit_overlay(commit_items(2));
+
+        // Quit key is inert while the overlay is open.
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('q')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(!matches!(outcome, super::Effect::Quit));
+        assert!(app.commit_overlay_view().is_some());
+
+        // Esc closes without applying.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Esc),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(app.commit_overlay_view().is_none());
+
+        // b also closes without applying.
+        app.open_commit_overlay(commit_items(2));
+        let outcome = super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('b')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(app.commit_overlay_view().is_none());
+        assert!(matches!(outcome, super::Effect::None));
+    }
+
+    #[test]
+    fn jump_to_hunk_advances_when_file_fits_viewport() {
+        let files = vec![
+            create_test_file_with_hunks(&["a", "b", "c"], &["a", "B", "c"], &[1], &[1]),
+            create_test_file_with_hunks(&["x", "y", "z"], &["x", "Y", "z"], &[1], &[1]),
+        ];
+
+        let mut app = AppState::new(files.len(), vec![false; files.len()], ViewMode::SideBySide);
+
+        app.jump_to_hunk(&files, 40, true);
+        assert_eq!(app.file_index, 0);
+        assert_eq!(app.scroll_offset, 0);
+
+        app.jump_to_hunk(&files, 40, true);
+        assert_eq!(app.file_index, 1);
+    }
+}
