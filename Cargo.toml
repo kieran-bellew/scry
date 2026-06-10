@@ -7,6 +7,7 @@ description = "Interactive side-by-side git diff viewer for PR review"
 authors = ["Kieran Bellew"]
 license = "MIT"
 repository = "https://github.com/kieran-bellew/scry"
+homepage = "https://github.com/kieran-bellew/scry"
 readme = "README.md"
 keywords = ["git", "diff", "review", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
@@ -47,9 +48,13 @@ strip = "debuginfo"
 inherits = "release"
 lto = "thin"
 
+# Single-package workspace so dist's workspace-level config has a home.
+[workspace]
+
 # Config for 'dist' (https://opensource.axo.dev/cargo-dist/).
-# Single-crate repo, so config lives under [package.metadata.dist].
-[package.metadata.dist]
+# Workspace-level keys (cargo-dist-version, ci, publish-jobs, …) are only read
+# from [workspace.metadata.dist], not [package.metadata.dist].
+[workspace.metadata.dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax).
 cargo-dist-version = "0.28.0"
 # CI backends to support.
