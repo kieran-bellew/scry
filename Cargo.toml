@@ -2,6 +2,7 @@
 name = "scry"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Interactive side-by-side git diff viewer for PR review"
 authors = ["Kieran Bellew"]
 license = "MIT"
