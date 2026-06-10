@@ -33,7 +33,10 @@ use crate::{
     app::{AppState, CommitListItem, Effect, ViewPrefs, handle_keypress, handle_mouse},
     config::{Action, KeyBindings},
     coords::DisplayRow,
-    git::{get_commits_in_range, get_recent_commits, resolve_commit_comparison},
+    git::{
+        get_commits_in_range, get_recent_commits, resolve_commit_comparison,
+        resolve_commit_range_comparison,
+    },
     highlight::HighlightCache,
     model::{DiffFileView, LineNumber, ResolvedComparison},
     note::NoteStore,
@@ -473,11 +476,16 @@ where
                     Event::Mouse(mouse) => {
                         let (columns, rows) =
                             crossterm::terminal::size().context("failed to read terminal size")?;
-                        // A click on a commit row in the overlay picks it.
-                        if let Effect::PickCommit(picked) =
-                            handle_mouse(mouse, &self.files, &mut self.app, columns, rows)
-                        {
-                            requested_job = self.prepare_commit_pick(picked);
+                        // A click on a commit row in the overlay picks it (or
+                        // completes a range when an anchor is marked).
+                        match handle_mouse(mouse, &self.files, &mut self.app, columns, rows) {
+                            Effect::PickCommit(picked) => {
+                                requested_job = self.prepare_commit_pick(picked);
+                            }
+                            Effect::PickCommitRange(anchor, endpoint) => {
+                                requested_job = self.prepare_commit_range_pick(anchor, endpoint);
+                            }
+                            _ => {}
                         }
                         needs_redraw = true;
                     }
@@ -685,6 +693,11 @@ where
                     return Ok(EffectOutcome::Rescope(Box::new(job)));
                 }
             }
+            Effect::PickCommitRange(anchor, endpoint) => {
+                if let Some(job) = self.prepare_commit_range_pick(anchor, endpoint) {
+                    return Ok(EffectOutcome::Rescope(Box::new(job)));
+                }
+            }
             Effect::ScopeBack => {
                 if let Some(job) = self.prepare_scope_back() {
                     return Ok(EffectOutcome::Rescope(Box::new(job)));
@@ -723,6 +736,41 @@ where
             trigger: RebuildTrigger::PickCommit {
                 scoped,
                 allow_empty,
+            },
+        })
+    }
+
+    /// Resolve an overlay range pick (anchor + endpoint, both commits) into a
+    /// [`RebuildJob`] for the worker. Both ends are `CommitListItem::Commit`
+    /// (the overlay only emits a range for two commits); `Original` never
+    /// reaches here. Order is handled in `resolve_commit_range_comparison`
+    /// (`older^..newer`). A failed resolution logs a notice and dispatches no
+    /// job, matching the single-commit path. The resulting scope is one entry
+    /// in the scope history, so scope-back pops the whole range at once.
+    fn prepare_commit_range_pick(
+        &mut self,
+        anchor: CommitListItem,
+        endpoint: CommitListItem,
+    ) -> Option<RebuildJob> {
+        let (CommitListItem::Commit(a), CommitListItem::Commit(b)) = (&anchor, &endpoint) else {
+            // Defensive: a non-commit bound can't form a range. Fall back to
+            // scoping the endpoint alone rather than dropping the action.
+            return self.prepare_commit_pick(endpoint);
+        };
+        let new_comparison = match resolve_commit_range_comparison(self.repo_root, a, b) {
+            Ok(comparison) => comparison,
+            Err(error) => {
+                let notice = format!("range scope failed: {error:#}");
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+                return None;
+            }
+        };
+        Some(RebuildJob {
+            comparison: new_comparison,
+            trigger: RebuildTrigger::PickCommit {
+                scoped: true,
+                allow_empty: false,
             },
         })
     }
