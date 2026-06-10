@@ -319,6 +319,39 @@ fn build_commit_scope_comparison(
     }
 }
 
+/// Comparison scoped to a span of commits: `older^..newer`. The diff shows
+/// every change introduced by the commits from `older` through `newer`
+/// inclusive. `older` is the oldest commit in the span — its parent is the
+/// base, so a root `older` (no parent) falls back to git's empty tree.
+fn build_commit_range_comparison(
+    older: &CommitEntry,
+    newer: &CommitEntry,
+    head_commit: &str,
+    older_parent_commit: Option<&str>,
+) -> ResolvedComparison {
+    ResolvedComparison {
+        strategy_id: StrategyId::Range,
+        base_ref: format!("{}^", older.short_sha),
+        head_ref: newer.short_sha.clone(),
+        base_commit: older_parent_commit.unwrap_or(EMPTY_TREE_HASH).to_string(),
+        head_commit: head_commit.to_string(),
+        summary: format!(
+            "{}..{} {}",
+            older.short_sha,
+            newer.short_sha,
+            truncate_subject(&newer.subject, COMMIT_SUMMARY_SUBJECT_WIDTH)
+        ),
+        details: vec![
+            format!("range: {}^..{}", older.short_sha, newer.short_sha),
+            format!("newest: {} {}", newer.short_sha, newer.subject),
+            format!("oldest: {} {}", older.short_sha, older.subject),
+        ],
+        ahead_count: None,
+        includes_uncommitted: false,
+        pathspec: Vec::new(),
+    }
+}
+
 /// Resolve a commit entry into a parent..commit comparison via git.
 pub(crate) fn resolve_commit_comparison(
     repo_root: &Path,
@@ -342,6 +375,55 @@ pub(crate) fn resolve_commit_comparison(
         entry,
         &head_commit,
         parent_commit.as_deref(),
+    ))
+}
+
+/// Resolve a pair of commit entries into an `older^..newer` range comparison.
+///
+/// The two entries may be passed in any order: this discovers which is the
+/// ancestor (older) via `git merge-base --is-ancestor` and bases the diff on
+/// the older commit's parent so the range covers every commit from `older`
+/// through `newer` inclusive. A root `older` (no parent) diffs from the empty
+/// tree. When both entries are the same commit, this is equivalent to a
+/// single-commit `parent..commit` scope.
+pub(crate) fn resolve_commit_range_comparison(
+    repo_root: &Path,
+    a: &CommitEntry,
+    b: &CommitEntry,
+) -> Result<ResolvedComparison> {
+    // `a` is an ancestor of `b` ⇒ `a` is older. Otherwise treat `b` as older
+    // (covers `b` ancestor-of-`a` and the equal-commit case).
+    let a_is_ancestor_of_b = run_git(
+        [
+            "merge-base",
+            "--is-ancestor",
+            &format!("{}^{{commit}}", a.short_sha),
+            &format!("{}^{{commit}}", b.short_sha),
+        ],
+        repo_root,
+    )
+    .is_ok();
+    let (older, newer) = if a_is_ancestor_of_b { (a, b) } else { (b, a) };
+
+    let head_commit = run_git_text(
+        ["rev-parse", &format!("{}^{{commit}}", newer.short_sha)],
+        repo_root,
+    )?
+    .trim()
+    .to_string();
+    // Root commits have no parent; rev-parse fails and we diff against the
+    // empty tree instead.
+    let older_parent_commit = run_git_text(
+        ["rev-parse", &format!("{}^^{{commit}}", older.short_sha)],
+        repo_root,
+    )
+    .ok()
+    .map(|value| value.trim().to_string());
+    Ok(build_commit_range_comparison(
+        older,
+        newer,
+        &head_commit,
+        older_parent_commit.as_deref(),
     ))
 }
 
@@ -375,8 +457,8 @@ pub(crate) fn resolve_comparison(
 #[cfg(test)]
 mod tests {
     use super::{
-        CommitEntry, EMPTY_TREE_HASH, build_commit_scope_comparison, parse_commit_log,
-        truncate_subject,
+        CommitEntry, EMPTY_TREE_HASH, build_commit_range_comparison, build_commit_scope_comparison,
+        parse_commit_log, truncate_subject,
     };
     use crate::model::StrategyId;
 
@@ -464,6 +546,38 @@ mod tests {
     }
 
     #[test]
+    fn commit_range_uses_older_parent_as_base_and_newer_as_head() {
+        let older = entry("0lde57", "feat: start", "3 days ago");
+        let newer = entry("new3577", "feat: finish", "1 day ago");
+
+        let comparison = build_commit_range_comparison(
+            &older,
+            &newer,
+            "new3577deadbeef",
+            Some("0lde57parent00"),
+        );
+
+        assert_eq!(comparison.strategy_id, StrategyId::Range);
+        assert_eq!(comparison.base_commit, "0lde57parent00");
+        assert_eq!(comparison.head_commit, "new3577deadbeef");
+        assert_eq!(comparison.base_ref, "0lde57^");
+        assert_eq!(comparison.head_ref, "new3577");
+        assert_eq!(comparison.summary, "0lde57..new3577 feat: finish");
+        assert!(!comparison.includes_uncommitted);
+    }
+
+    #[test]
+    fn commit_range_falls_back_to_empty_tree_for_root_lower_bound() {
+        let older = entry("r007", "initial commit", "1 year ago");
+        let newer = entry("new3577", "feat: finish", "1 day ago");
+
+        let comparison = build_commit_range_comparison(&older, &newer, "new3577deadbeef", None);
+
+        assert_eq!(comparison.base_commit, EMPTY_TREE_HASH);
+        assert_eq!(comparison.head_commit, "new3577deadbeef");
+    }
+
+    #[test]
     fn truncate_subject_keeps_short_values_unchanged() {
         assert_eq!(truncate_subject("short", 48), "short");
     }
@@ -479,8 +593,9 @@ mod tests {
         use tempfile::TempDir;
 
         use super::super::{
-            get_repository_root, resolve_commit_comparison, resolve_only_uncommitted_comparison,
-            resolve_range_comparison, resolve_upstream_ahead_comparison,
+            get_repository_root, resolve_commit_comparison, resolve_commit_range_comparison,
+            resolve_only_uncommitted_comparison, resolve_range_comparison,
+            resolve_upstream_ahead_comparison,
         };
         use crate::diff::{build_file_views, get_diff_file_descriptors};
         use crate::git::get_commits_in_range;
@@ -780,6 +895,58 @@ mod tests {
             let views = build_file_views(&repo_root, &comparison, &descriptors);
             assert_eq!(views.len(), 1);
             assert_eq!(views[0].right_lines, vec!["alpha", "beta"]);
+        }
+
+        // ---- Scenario 4b: commit-range scoping (anchor span) ---------------
+
+        #[test]
+        fn commit_range_spans_older_parent_to_newer_regardless_of_order() {
+            if !git_available() {
+                return;
+            }
+            // Three commits: c1 (root) -> c2 -> c3. A range from c2..c3 must
+            // base on c2's parent (c1) and head at c3, covering both later
+            // commits but excluding c1's own additions.
+            let repo = init_repo();
+            let root = repo.path();
+            write_file(root, "f.txt", "one\n");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "c1 root"]);
+            write_file(root, "f.txt", "one\ntwo\n");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "c2 add two"]);
+            write_file(root, "f.txt", "one\ntwo\nthree\n");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "c3 add three"]);
+
+            let repo_root = get_repository_root(root).expect("repo root");
+            // Newest-first: [c3, c2, c1].
+            let commits = get_commits_in_range(&repo_root, super::super::EMPTY_TREE_HASH, "HEAD")
+                .expect("commits");
+            assert_eq!(commits.len(), 3);
+            let (c3, c2, c1) = (&commits[0], &commits[1], &commits[2]);
+
+            // Forward order (older, newer) and reversed order must resolve the
+            // same base/head — base is c2's parent (c1), head is c3.
+            let forward =
+                resolve_commit_range_comparison(&repo_root, c2, c3).expect("forward range");
+            let reversed =
+                resolve_commit_range_comparison(&repo_root, c3, c2).expect("reversed range");
+            assert_eq!(forward.base_commit, reversed.base_commit);
+            assert_eq!(forward.head_commit, reversed.head_commit);
+            assert_eq!(forward.strategy_id, StrategyId::Range);
+
+            // The c2..c3 diff over f.txt adds "two" and "three" on top of c1.
+            let descriptors = get_diff_file_descriptors(&repo_root, &forward).expect("descriptors");
+            let views = build_file_views(&repo_root, &forward, &descriptors);
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].right_lines, vec!["one", "two", "three"]);
+
+            // A range whose lower bound is the root commit diffs from the empty
+            // tree (the whole history shows as added).
+            let from_root =
+                resolve_commit_range_comparison(&repo_root, c1, c3).expect("root-bound range");
+            assert_eq!(from_root.base_commit, super::super::EMPTY_TREE_HASH);
         }
 
         // ---- Scenario 5: C-quoted paths (special chars / unicode) ----------

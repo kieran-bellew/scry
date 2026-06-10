@@ -434,16 +434,36 @@ pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'s
 
 /// Full-body overlay listing the commits of the comparison range, newest
 /// first, with a selection highlight. Returns exactly `body_line_count` lines.
+/// Background tint for the rows inside a marked commit range (between the
+/// anchor and the highlighted endpoint, exclusive of the endpoint's own
+/// stronger `selected_bg`). A muted slate that sits one step below the
+/// selection highlight so the span reads as "in range" without stealing the
+/// cursor's emphasis. Kept local to the overlay so the shared theme stays
+/// owned by its lane.
+fn commit_range_span_bg() -> Color {
+    Color::Rgb(30, 34, 48)
+}
+
 fn commit_overlay_lines(
     items: &[CommitListItem],
     selected: usize,
+    anchor: Option<usize>,
     width: usize,
     body_line_count: usize,
 ) -> Vec<Line<'static>> {
+    // The inclusive span between the anchor and the highlighted endpoint, when
+    // a range anchor is marked. Order-independent so marking either bound first
+    // tints the same rows.
+    let span = anchor.map(|a| (a.min(selected), a.max(selected)));
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_line_count);
     lines.push(Line::from(fit_line("", width)));
+    let header = if anchor.is_some() {
+        "  COMMITS  (space: clear anchor, enter: review range, esc: clear)"
+    } else {
+        "  COMMITS  (j/k: move, space: mark range, enter: review, esc: close)"
+    };
     lines.push(Line::styled(
-        fit_line("  COMMITS  (j/k: move, enter: review, esc: close)", width),
+        fit_line(header, width),
         Style::default()
             .fg(ui_theme().chrome)
             .add_modifier(Modifier::BOLD),
@@ -454,7 +474,17 @@ fn commit_overlay_lines(
     let scroll = tree_scroll_for_selection(selected, items.len(), visible_rows);
     for (index, item) in items.iter().enumerate().skip(scroll).take(visible_rows) {
         let is_selected = index == selected;
-        let marker = if is_selected { "\u{25b8} " } else { "  " };
+        let is_anchor = anchor == Some(index);
+        let in_span = span.is_some_and(|(lo, hi)| (lo..=hi).contains(&index));
+        // The highlighted endpoint keeps the \u{25b8} caret; the marked anchor
+        // gets a distinct \u{2503} bar so the two ends of a range read apart.
+        let marker = if is_selected {
+            "\u{25b8} "
+        } else if is_anchor {
+            "\u{2503} "
+        } else {
+            "  "
+        };
         let text = match item {
             CommitListItem::Original { label } => format!("  {marker}{label}"),
             CommitListItem::Commit(entry) => format!(
@@ -466,6 +496,10 @@ fn commit_overlay_lines(
             Style::default()
                 .bg(ui_theme().selected_bg)
                 .add_modifier(Modifier::BOLD)
+        } else if in_span {
+            // Range rows between the ends are tinted (not bolded) so the span
+            // is visible without competing with the endpoint highlight.
+            Style::default().bg(commit_range_span_bg())
         } else {
             Style::default()
         };
@@ -515,7 +549,10 @@ pub(crate) fn render_empty_state(
 
     if let Some((items, selected)) = commits {
         let remaining = rows.saturating_sub(lines.len()).max(1);
-        lines.extend(commit_overlay_lines(items, selected, columns, remaining));
+        // The empty-state history list has no range anchor (clean tree).
+        lines.extend(commit_overlay_lines(
+            items, selected, None, columns, remaining,
+        ));
     }
 
     while lines.len() < rows {
@@ -2033,6 +2070,7 @@ pub(crate) fn render_frame(
     let tree_filter = app.goto_filter();
     let show_help = app.is_help_visible();
     let commit_overlay = app.commit_overlay_view();
+    let commit_anchor = app.commit_overlay_anchor();
     let tree_width = app.prefs.tree_width.get();
     let split_percent = app.prefs.split_percent.get();
     let log_entries = if app.prefs.show_log {
@@ -2126,6 +2164,7 @@ pub(crate) fn render_frame(
         lines.extend(commit_overlay_lines(
             items,
             selected,
+            commit_anchor,
             layout.columns,
             layout.body_line_count,
         ));
@@ -2614,6 +2653,52 @@ mod tests {
         assert_fills_terminal(&grid, 80, 20);
         let joined = grid.join("\n");
         assert!(joined.contains("fix the thing"), "overlay subject missing");
+    }
+
+    #[test]
+    fn commit_overlay_marks_anchor_and_tints_span_width_exact() {
+        let items: Vec<crate::app::CommitListItem> = (0..4)
+            .map(|i| {
+                crate::app::CommitListItem::Commit(CommitEntry {
+                    short_sha: format!("sha{i}"),
+                    subject: format!("subject {i}"),
+                    relative_time: "now".to_string(),
+                })
+            })
+            .collect();
+        // Anchor at row 1, endpoint highlighted at row 3 → span covers 1..=3.
+        let width = 60;
+        let lines = super::commit_overlay_lines(&items, 3, Some(1), width, 10);
+
+        // Width-exact: every rendered line is exactly `width` display columns.
+        for line in &lines {
+            let text: String = line
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>();
+            assert_eq!(
+                crate::text::display_width(&text),
+                width,
+                "overlay line not width-exact: {line:?}"
+            );
+        }
+
+        let joined: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The header advertises the range key once an anchor is set.
+        assert!(joined.contains("review range"), "range hint missing");
+        // The anchor row carries the bar glyph, the endpoint the caret.
+        assert!(joined.contains('\u{2503}'), "anchor marker missing");
+        assert!(joined.contains('\u{25b8}'), "endpoint caret missing");
     }
 
     #[test]

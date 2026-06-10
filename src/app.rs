@@ -73,6 +73,11 @@ pub(crate) enum CommitListItem {
 pub(crate) struct CommitOverlayState {
     pub(crate) items: Vec<CommitListItem>,
     pub(crate) selected: usize,
+    /// Index of the range anchor, if the user has marked one (Space). When set,
+    /// Enter scopes the diff to the span between this anchor and `selected`
+    /// (inclusive, order-independent). `None` ⇒ Enter picks the single
+    /// highlighted commit.
+    pub(crate) anchor: Option<usize>,
 }
 
 /// The single side effect a keypress asks the event loop to perform. A
@@ -101,6 +106,10 @@ pub(crate) enum Effect {
     BrowseCommits,
     /// Commit (or original-comparison entry) picked in the overlay.
     PickCommit(CommitListItem),
+    /// A span of commits picked in the overlay (range anchor + endpoint). Both
+    /// are `CommitListItem::Commit`; the loop resolves `older^..newer` (order
+    /// handled in git). Carries (anchor, endpoint) as marked/highlighted.
+    PickCommitRange(CommitListItem, CommitListItem),
     /// Return to the previously selected comparison scope.
     ScopeBack,
     /// (file index, now-reviewed) — the loop persists the review store.
@@ -606,13 +615,27 @@ impl AppState {
         if items.is_empty() {
             return;
         }
-        self.modal = Modal::Commits(CommitOverlayState { items, selected: 0 });
+        self.modal = Modal::Commits(CommitOverlayState {
+            items,
+            selected: 0,
+            anchor: None,
+        });
     }
 
     /// Overlay items and selected index, for rendering.
     pub(crate) fn commit_overlay_view(&self) -> Option<(&[CommitListItem], usize)> {
         match &self.modal {
             Modal::Commits(overlay) => Some((overlay.items.as_slice(), overlay.selected)),
+            _ => None,
+        }
+    }
+
+    /// The marked range anchor index, if the commit overlay is open and the
+    /// user has set one (Space). Rendered as a marked row distinct from the
+    /// highlighted endpoint, with the rows between them tinted as the span.
+    pub(crate) fn commit_overlay_anchor(&self) -> Option<usize> {
+        match &self.modal {
+            Modal::Commits(overlay) => overlay.anchor,
             _ => None,
         }
     }
@@ -682,10 +705,14 @@ impl AppState {
         let visible_rows = body_line_count.saturating_sub(HEADER_ROWS).max(1);
         let scroll = tree_scroll_for_selection(overlay.selected, overlay.items.len(), visible_rows);
         let clicked_index = scroll + (row - HEADER_ROWS);
-        let picked = overlay.items.get(clicked_index).cloned()?;
+        if clicked_index >= overlay.items.len() {
+            return None;
+        }
         overlay.selected = clicked_index;
+        // A click with a live anchor completes the range, mirroring Enter.
+        let effect = commit_overlay_pick(overlay);
         self.modal = Modal::None;
-        Some(Effect::PickCommit(picked))
+        Some(effect)
     }
 
     /// Clear hunk focus and the current file's hunk anchor — every scroll or
@@ -1926,6 +1953,27 @@ fn next_match_index(
     }
 }
 
+/// Resolve an Enter (or click) in the commit overlay into the pick effect.
+///
+/// With a range anchor set and both ends being commits, this yields a
+/// [`Effect::PickCommitRange`] (anchor, endpoint). When the anchor coincides
+/// with the endpoint, or no anchor is set, it falls back to a single
+/// [`Effect::PickCommit`] on the highlighted item — preserving today's
+/// behavior. An out-of-range selection yields [`Effect::None`].
+fn commit_overlay_pick(overlay: &CommitOverlayState) -> Effect {
+    let Some(endpoint) = overlay.items.get(overlay.selected).cloned() else {
+        return Effect::None;
+    };
+    if let Some(anchor_index) = overlay.anchor
+        && anchor_index != overlay.selected
+        && let Some(anchor @ CommitListItem::Commit(_)) = overlay.items.get(anchor_index)
+        && matches!(endpoint, CommitListItem::Commit(_))
+    {
+        return Effect::PickCommitRange(anchor.clone(), endpoint);
+    }
+    Effect::PickCommit(endpoint)
+}
+
 pub(crate) fn handle_keypress(
     key: KeyEvent,
     files: &[DiffFileView],
@@ -1965,8 +2013,10 @@ pub(crate) fn handle_keypress(
     }
 
     if let Modal::Commits(overlay) = &mut app.modal {
-        // Modal: navigation moves the highlight, Enter applies, Esc or the
-        // browse key closes; every other key is inert.
+        // Modal: navigation moves the highlight, Space marks/clears a range
+        // anchor, Enter applies (single commit, or the anchored span), Esc
+        // clears the anchor then closes; the browse key closes. Other keys
+        // are inert.
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 overlay.selected = overlay.selected.saturating_sub(1);
@@ -1975,16 +2025,33 @@ pub(crate) fn handle_keypress(
                 let last_index = overlay.items.len().saturating_sub(1);
                 overlay.selected = overlay.selected.saturating_add(1).min(last_index);
             }
-            KeyCode::Enter => {
-                let picked = overlay.items.get(overlay.selected).cloned();
-                app.modal = Modal::None;
-                return match picked {
-                    Some(item) => Effect::PickCommit(item),
-                    None => Effect::None,
+            KeyCode::Char(' ') | KeyCode::Char('v') => {
+                // Toggle the range anchor on the highlighted row. Pressing it
+                // again (on the same or any row) clears it. The `Original`
+                // (restore) entry can't bound a range, so it never anchors.
+                let on_commit = matches!(
+                    overlay.items.get(overlay.selected),
+                    Some(CommitListItem::Commit(_))
+                );
+                overlay.anchor = match overlay.anchor {
+                    Some(_) => None,
+                    None if on_commit => Some(overlay.selected),
+                    None => None,
                 };
             }
-            KeyCode::Esc => {
+            KeyCode::Enter => {
+                let result = commit_overlay_pick(overlay);
                 app.modal = Modal::None;
+                return result;
+            }
+            KeyCode::Esc => {
+                // Esc clears a live anchor first (keeping the overlay open), so
+                // a single Esc undoes a mismark; a second Esc closes.
+                if overlay.anchor.is_some() {
+                    overlay.anchor = None;
+                } else {
+                    app.modal = Modal::None;
+                }
             }
             _ => {
                 if matches!(keybindings.action_for_key(key), Some(Action::BrowseCommits)) {
@@ -3137,6 +3204,125 @@ mod tests {
             }
             other => panic!("expected picked commit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn commit_overlay_space_marks_range_and_enter_emits_span() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let keybindings = crate::config::KeyBindings::default();
+        let press = |app: &mut AppState, code: KeyCode| {
+            super::handle_keypress(KeyEvent::from(code), &files, app, 40, &keybindings)
+        };
+
+        // --- Forward: anchor at top (sha0), move down to sha2, Enter --------
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.open_commit_overlay(commit_items(3));
+        assert_eq!(app.commit_overlay_anchor(), None);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(
+            app.commit_overlay_anchor(),
+            Some(0),
+            "space marks the anchor"
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        // Anchor stays put while the highlight moves to the endpoint.
+        assert_eq!(app.commit_overlay_anchor(), Some(0));
+        assert_eq!(app.commit_overlay_view().unwrap().1, 2);
+        let outcome = press(&mut app, KeyCode::Enter);
+        assert!(app.commit_overlay_view().is_none());
+        match outcome {
+            super::Effect::PickCommitRange(
+                super::CommitListItem::Commit(anchor),
+                super::CommitListItem::Commit(endpoint),
+            ) => {
+                assert_eq!(anchor.short_sha, "sha0");
+                assert_eq!(endpoint.short_sha, "sha2");
+            }
+            other => panic!("expected range pick, got {other:?}"),
+        }
+
+        // --- Reversed: anchor at bottom, move up; (anchor, endpoint) order --
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.open_commit_overlay(commit_items(3));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down); // highlight sha2
+        press(&mut app, KeyCode::Char('v')); // 'v' also marks
+        assert_eq!(app.commit_overlay_anchor(), Some(2));
+        press(&mut app, KeyCode::Up); // highlight sha1
+        let outcome = press(&mut app, KeyCode::Enter);
+        match outcome {
+            super::Effect::PickCommitRange(
+                super::CommitListItem::Commit(anchor),
+                super::CommitListItem::Commit(endpoint),
+            ) => {
+                // The effect carries (anchor, endpoint) as marked — git resolves
+                // older/newer regardless, so reversed selection is preserved
+                // here without normalization.
+                assert_eq!(anchor.short_sha, "sha2");
+                assert_eq!(endpoint.short_sha, "sha1");
+            }
+            other => panic!("expected reversed range pick, got {other:?}"),
+        }
+
+        // --- No anchor: Enter is still a single-commit pick ----------------
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.open_commit_overlay(commit_items(3));
+        press(&mut app, KeyCode::Down);
+        let outcome = press(&mut app, KeyCode::Enter);
+        match outcome {
+            super::Effect::PickCommit(super::CommitListItem::Commit(entry)) => {
+                assert_eq!(entry.short_sha, "sha1");
+            }
+            other => panic!("expected single pick, got {other:?}"),
+        }
+
+        // --- Anchor == endpoint: degrades to a single-commit pick ----------
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.open_commit_overlay(commit_items(3));
+        press(&mut app, KeyCode::Char(' ')); // anchor sha0, highlight sha0
+        let outcome = press(&mut app, KeyCode::Enter);
+        match outcome {
+            super::Effect::PickCommit(super::CommitListItem::Commit(entry)) => {
+                assert_eq!(entry.short_sha, "sha0");
+            }
+            other => panic!("expected single pick for zero-width range, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commit_overlay_space_and_escape_clear_the_anchor() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let keybindings = crate::config::KeyBindings::default();
+        let press = |app: &mut AppState, code: KeyCode| {
+            super::handle_keypress(KeyEvent::from(code), &files, app, 40, &keybindings)
+        };
+
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.open_commit_overlay(commit_items(3));
+
+        // Space marks, Space again clears (toggle).
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.commit_overlay_anchor(), Some(0));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.commit_overlay_anchor(), None, "second space clears");
+
+        // Re-mark, then Esc clears the anchor but keeps the overlay open; a
+        // second Esc closes it.
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.commit_overlay_anchor(), Some(0));
+        press(&mut app, KeyCode::Esc);
+        assert!(
+            app.commit_overlay_view().is_some(),
+            "first Esc keeps the overlay open"
+        );
+        assert_eq!(app.commit_overlay_anchor(), None, "first Esc clears anchor");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.commit_overlay_view().is_none(), "second Esc closes");
     }
 
     #[test]
