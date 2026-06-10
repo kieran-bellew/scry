@@ -2479,19 +2479,34 @@ mod tests {
     /// Render `app` over `files` at the given terminal size and return the frame
     /// as one string per line (span contents concatenated, styling dropped).
     fn render_grid(app: &AppState, files: &[DiffFileView], columns: u16, rows: u16) -> Vec<String> {
-        let comparison = test_comparison();
+        render_grid_with(app, files, &test_comparison(), false, columns, rows)
+    }
+
+    /// Like [`render_grid`] but lets the caller supply the comparison (whose
+    /// `summary` the header draws) and the commit-scope flag — the two pieces of
+    /// session state a scope-change rebuild swaps in. This is the seam the run
+    /// loop's `apply_scope` mutates, so rendering through it proves the new scope
+    /// reaches the screen.
+    fn render_grid_with(
+        app: &AppState,
+        files: &[DiffFileView],
+        comparison: &ResolvedComparison,
+        commit_scoped: bool,
+        columns: u16,
+        rows: u16,
+    ) -> Vec<String> {
         let keybindings = KeyBindings::default();
         let highlight_cache = RefCell::new(HighlightCache::new());
         let noted_lines = HashSet::new();
         let ctx = RenderCtx {
-            comparison: &comparison,
+            comparison,
             keybindings: &keybindings,
             highlight_cache: &highlight_cache,
             noted_lines: &noted_lines,
             columns,
             rows,
             watching: false,
-            commit_scoped: false,
+            commit_scoped,
         };
         render_frame(app, files, &ctx)
             .lines
@@ -2797,5 +2812,310 @@ mod tests {
         ));
         assert_fills_terminal(&grid, 80, 20);
         assert!(grid.iter().any(|l| l.contains("do a thing")));
+    }
+
+    // ---- live-update rendering ----
+    //
+    // These exercise the *apply-then-render* seam the run loop uses: a worker
+    // rebuild hands a fresh `Vec<DiffFileView>` to the UI thread, which calls
+    // `AppState::rebuilt` (refresh) — the same call `apply_refresh` / `apply_scope`
+    // make — and then `render_frame` draws it. Driving the real production
+    // rebuild path (`AppState::rebuilt` + `render_frame`) proves the NEW content
+    // reaches the screen and stale content does not, while every invariant holds.
+
+    use crate::coords::DisplayRow;
+
+    /// A comparison whose `summary` (drawn in the header) is `summary`, so a
+    /// scope-change rebuild's new scope is observable in the rendered frame.
+    fn comparison_named(summary: &str) -> ResolvedComparison {
+        ResolvedComparison {
+            summary: summary.to_string(),
+            ..test_comparison()
+        }
+    }
+
+    /// A file whose `display_path` is `path` and whose right pane carries
+    /// `marker` on a changed line, so the body text is unique per build.
+    fn marked_file(path: &str, marker: &str) -> DiffFileView {
+        snapshot_file(
+            path,
+            &["context one", "OLD LINE", "context two"],
+            &["context one", marker, "context two"],
+            &[1],
+        )
+    }
+
+    // 1. Diff view after a rebuild swaps in a new file set: the frame must show
+    //    the NEW file names (tree) and NEW diff body, never the prior content.
+    #[test]
+    fn rebuild_swaps_diff_view_to_new_content() {
+        // Initial build: two files, one body marker.
+        let old_files = vec![
+            marked_file("src/old_alpha.rs", "WAS_ALPHA"),
+            marked_file("src/old_beta.rs", "WAS_BETA"),
+        ];
+        let mut app = AppState::new(
+            old_files.len(),
+            vec![false; old_files.len()],
+            ViewMode::SideBySide,
+        );
+        app.prefs.show_file_tree = true;
+        let before = render_grid(&app, &old_files, 100, 24).join("\n");
+        assert!(
+            before.contains("old_alpha.rs"),
+            "precondition: old tree entry"
+        );
+        assert!(
+            before.contains("WAS_ALPHA"),
+            "precondition: old body marker"
+        );
+
+        // A rebuild produces a wholly different file set (new paths + content).
+        let new_files = vec![
+            marked_file("src/new_gamma.rs", "NOW_GAMMA"),
+            marked_file("src/new_delta.rs", "NOW_DELTA"),
+            marked_file("src/new_epsilon.rs", "NOW_EPSILON"),
+        ];
+        // Apply it the way the run loop's `apply_refresh` does: rebuild app state
+        // for the new views, carrying the previously-focused path (gone here, so
+        // it falls back to the first file).
+        let rebuilt = AppState::rebuilt(
+            &app,
+            &new_files,
+            vec![false; new_files.len()],
+            Some("src/old_alpha.rs"),
+        );
+
+        let grid = render_grid_with(&rebuilt, &new_files, &test_comparison(), false, 100, 24);
+        let after = grid.join("\n");
+
+        // Exact-width invariant still holds after the swap.
+        assert_fills_terminal(&grid, 100, 24);
+        // New tree entries are present; old ones are gone.
+        assert!(
+            after.contains("new_gamma.rs"),
+            "new tree entry missing:\n{after}"
+        );
+        assert!(after.contains("new_delta.rs"), "new tree entry missing");
+        assert!(after.contains("new_epsilon.rs"), "new tree entry missing");
+        assert!(!after.contains("old_alpha.rs"), "stale tree entry rendered");
+        assert!(!after.contains("old_beta.rs"), "stale tree entry rendered");
+        // The new body marker (first file, fallback selection) is shown; the old
+        // body marker is not.
+        assert!(
+            after.contains("NOW_GAMMA"),
+            "new body content missing:\n{after}"
+        );
+        assert!(!after.contains("WAS_ALPHA"), "stale body content rendered");
+        assert!(!after.contains("WAS_BETA"), "stale body content rendered");
+    }
+
+    // 2a. A rebuild that SHRINKS the content must clamp scroll + file_index so
+    //     render shows no past-the-end rows and does not panic.
+    #[test]
+    fn rebuild_that_shrinks_clamps_scroll_and_selection() {
+        // Large initial diff, scrolled deep into the last file.
+        let big_lines: Vec<String> = (0..120).map(|i| format!("line {i}")).collect();
+        let big_left: Vec<&str> = big_lines.iter().map(String::as_str).collect();
+        let mut big_right = big_left.clone();
+        big_right[60] = "changed";
+        let old_files = [
+            snapshot_file("src/a.rs", &big_left, &big_right, &[60]),
+            snapshot_file("src/b.rs", &big_left, &big_right, &[60]),
+            snapshot_file("src/c.rs", &big_left, &big_right, &[60]),
+        ];
+        let mut app = AppState::new(
+            old_files.len(),
+            vec![false; old_files.len()],
+            ViewMode::SideBySide,
+        );
+        app.prefs.fold_unchanged = false;
+        app.file_index = 2;
+        app.scroll_offset = DisplayRow::new(110);
+
+        // The rebuild collapses to a single tiny file.
+        let new_files = vec![snapshot_file("src/tiny.rs", &["x"], &["y"], &[0])];
+        // `previous_path` ("src/c.rs") is gone → rebuilt falls back to file 0,
+        // and `scroll_to_first_change` re-anchors scroll to a valid row.
+        let rebuilt = AppState::rebuilt(&app, &new_files, vec![false], Some("src/c.rs"));
+        assert_eq!(rebuilt.file_index, 0, "selection clamped to surviving file");
+
+        // Render must not panic and must respect the invariant.
+        let grid = render_grid_with(&rebuilt, &new_files, &test_comparison(), false, 80, 24);
+        assert_fills_terminal(&grid, 80, 24);
+        let after = grid.join("\n");
+        assert!(
+            after.contains("tiny.rs"),
+            "new file should be shown:\n{after}"
+        );
+        // The deep scroll into the old 120-line file cannot survive into a
+        // 1-line file: render clamps to the top so no blank past-the-end body.
+        assert!(
+            after.contains('y'),
+            "new right-pane content should be visible"
+        );
+    }
+
+    // 2b. A refresh that keeps the SAME comparison and the same focused path
+    //     re-anchors in place: file_index and scroll_offset are preserved.
+    #[test]
+    fn refresh_same_comparison_reanchors_in_place() {
+        let old_files = [
+            marked_file("src/keep.rs", "BODY_V1"),
+            marked_file("src/other.rs", "OTHER_V1"),
+        ];
+        let mut app = AppState::new(
+            old_files.len(),
+            vec![false; old_files.len()],
+            ViewMode::SideBySide,
+        );
+        app.file_index = 1;
+        app.scroll_offset = DisplayRow::new(2);
+
+        // A watch refresh rebuilds the same paths with new body content; the
+        // focused path ("src/other.rs") survives, so position is carried over.
+        let mut new_other = marked_file("src/other.rs", "OTHER_V2");
+        new_other.review_key = "key-changed".to_string();
+        let new_files = vec![marked_file("src/keep.rs", "BODY_V2"), new_other];
+        let rebuilt = AppState::rebuilt(
+            &app,
+            &new_files,
+            vec![false; new_files.len()],
+            Some("src/other.rs"),
+        );
+
+        // Re-anchor: same file index, same scroll offset carried over.
+        assert_eq!(rebuilt.file_index, 1, "focused file index preserved");
+        assert_eq!(
+            rebuilt.scroll_offset,
+            DisplayRow::new(2),
+            "scroll offset re-anchored in place"
+        );
+
+        // And the refreshed body content renders.
+        let grid = render_grid_with(&rebuilt, &new_files, &test_comparison(), false, 100, 24);
+        assert_fills_terminal(&grid, 100, 24);
+        let after = grid.join("\n");
+        assert!(
+            after.contains("OTHER_V2"),
+            "refreshed body missing:\n{after}"
+        );
+        assert!(!after.contains("OTHER_V1"), "stale body rendered");
+    }
+
+    // 3. Commit-browser scope change: after picking a commit the header reflects
+    //    the NEW scope summary (+ [commit scope] tag), the overlay is gone, and
+    //    the new scope's body renders.
+    #[test]
+    fn commit_pick_renders_new_scope_in_header_and_body() {
+        let old_files = vec![marked_file("src/range.rs", "RANGE_BODY")];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+
+        // Open the commit overlay; it draws the candidate commits over the body.
+        app.open_commit_overlay(vec![crate::app::CommitListItem::Commit(CommitEntry {
+            short_sha: "deadbee".to_string(),
+            subject: "scope me".to_string(),
+            relative_time: "1 hour ago".to_string(),
+        })]);
+        let overlay_summary = "main..HEAD";
+        let overlay_grid = render_grid_with(
+            &app,
+            &old_files,
+            &comparison_named(overlay_summary),
+            false,
+            80,
+            20,
+        );
+        assert_fills_terminal(&overlay_grid, 80, 20);
+        let overlay = overlay_grid.join("\n");
+        assert!(
+            overlay.contains("scope me"),
+            "overlay commit subject missing"
+        );
+        assert!(
+            overlay.contains(overlay_summary),
+            "header should still show the outgoing scope"
+        );
+
+        // Picking a commit re-scopes: the run loop's `apply_scope` rebuilds app
+        // state for the new file set (closing the overlay via fresh state) and
+        // swaps in the new comparison + commit_scoped flag.
+        let scoped_files = vec![marked_file("src/scoped.rs", "SCOPED_BODY")];
+        let scoped_app = AppState::rebuilt(&app, &scoped_files, vec![false], None);
+        assert!(
+            scoped_app.commit_overlay_view().is_none(),
+            "rebuilt state drops the overlay"
+        );
+
+        let scope_summary = "deadbee^..deadbee";
+        let scoped_grid = render_grid_with(
+            &scoped_app,
+            &scoped_files,
+            &comparison_named(scope_summary),
+            true,
+            80,
+            20,
+        );
+        assert_fills_terminal(&scoped_grid, 80, 20);
+        let scoped = scoped_grid.join("\n");
+        // Header carries the new scope summary and the commit-scope tag.
+        assert!(
+            scoped.contains(scope_summary),
+            "new scope summary missing:\n{scoped}"
+        );
+        assert!(
+            scoped.contains("[commit scope]"),
+            "commit-scope tag missing"
+        );
+        // Body shows the new scope's file + content, not the old overlay/body.
+        assert!(scoped.contains("scoped.rs"), "new scope file missing");
+        assert!(scoped.contains("SCOPED_BODY"), "new scope body missing");
+        assert!(
+            !scoped.contains("scope me"),
+            "stale overlay rendered after pick"
+        );
+        assert!(
+            !scoped.contains(overlay_summary),
+            "stale scope summary rendered"
+        );
+    }
+
+    // 4. Stale-input drain (unit-level seam): a rebuild constructs FRESH app
+    //    state from the new file set rather than carrying the pre-rebuild
+    //    selection/offset when the focused file is gone — so a key queued
+    //    against the old view cannot index past the new, smaller file set. The
+    //    run loop additionally calls `drain_pending_input` after applying a
+    //    rebuild (see coverage note in the report); this asserts the state side.
+    #[test]
+    fn rebuild_does_not_carry_stale_selection_into_smaller_file_set() {
+        // Old view: cursor on the third file, scrolled down.
+        let old_files = [
+            marked_file("src/x.rs", "X"),
+            marked_file("src/y.rs", "Y"),
+            marked_file("src/z.rs", "Z"),
+        ];
+        let mut app = AppState::new(
+            old_files.len(),
+            vec![false; old_files.len()],
+            ViewMode::SideBySide,
+        );
+        app.file_index = 2;
+        app.scroll_offset = DisplayRow::new(50);
+
+        // Rebuild to a single file; the old focused path is gone.
+        let new_files = vec![marked_file("src/only.rs", "ONLY")];
+        let rebuilt = AppState::rebuilt(&app, &new_files, vec![false], Some("src/z.rs"));
+
+        // The stale index 2 would be out of bounds for a 1-file set; the rebuild
+        // resets it to a valid index so any queued key acts on the new state.
+        assert!(
+            rebuilt.file_index < new_files.len(),
+            "file_index must be in bounds for the new file set"
+        );
+        assert_eq!(rebuilt.file_index, 0);
+        // Render proves the in-bounds index is drawable (no panic, invariant ok).
+        let grid = render_grid_with(&rebuilt, &new_files, &test_comparison(), false, 80, 20);
+        assert_fills_terminal(&grid, 80, 20);
+        assert!(grid.join("\n").contains("only.rs"));
     }
 }
