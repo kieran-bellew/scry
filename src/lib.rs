@@ -25,6 +25,8 @@ mod tree;
 
 use anyhow::{Context, Result};
 
+pub use crate::cli::handle_generate_command;
+
 use crate::{
     app::ViewPrefs,
     cli::parse_cli_options,

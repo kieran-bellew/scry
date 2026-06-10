@@ -5,7 +5,9 @@
 //! prints stored notes and exits without starting the TUI.
 
 use anyhow::{Result, bail};
-use clap::Parser;
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
+use std::io;
 use std::path::PathBuf;
 
 use crate::model::{StrategyArg, StrategyId, ThemeMode};
@@ -114,6 +116,27 @@ struct Cli {
     /// (e.g. `scry -- src/ Cargo.toml`).
     #[arg(last = true, value_name = "PATHSPEC")]
     pathspec: Vec<String>,
+    // Hidden packaging helpers (shell completions, man page). Marked hidden so
+    // they stay out of `--help`; consumed before the TUI launches. No doc
+    // comment: a doc comment here (or on the enum) would override the
+    // top-level `about` text in `--help`.
+    #[command(subcommand)]
+    generate: Option<GenerateCommand>,
+}
+
+// Hidden subcommands that emit packaging artifacts to stdout and exit. Used by
+// cargo-dist / Homebrew packaging to produce shell completions and a man page
+// from the live `Cli` definition, so they never drift from the actual flag set.
+// Deliberately no doc comments — clap would surface them in `scry --help`.
+#[derive(Subcommand, Debug)]
+enum GenerateCommand {
+    #[command(hide = true)]
+    GenerateCompletions {
+        // Target shell (bash, zsh, fish, powershell, elvish).
+        shell: Shell,
+    },
+    #[command(hide = true)]
+    GenerateMan,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +231,29 @@ pub(crate) fn parse_cli_options() -> Result<CliOptions> {
     CliOptions::try_from(cli)
 }
 
+/// Handle the hidden packaging subcommands (`generate-completions`,
+/// `generate-man`) if present, writing the artifact to stdout.
+///
+/// Returns `Ok(true)` when a generate subcommand was handled and the caller
+/// should exit before launching the TUI, `Ok(false)` otherwise. Parses argv
+/// directly so it can run before any of the interactive setup in
+/// [`crate::run`].
+pub fn handle_generate_command() -> Result<bool> {
+    match Cli::parse().generate {
+        Some(GenerateCommand::GenerateCompletions { shell }) => {
+            let mut command = Cli::command();
+            let bin_name = command.get_name().to_string();
+            clap_complete::generate(shell, &mut command, bin_name, &mut io::stdout());
+            Ok(true)
+        }
+        Some(GenerateCommand::GenerateMan) => {
+            clap_mangen::Man::new(Cli::command()).render(&mut io::stdout())?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +274,7 @@ mod tests {
             config: None,
             no_config: false,
             pathspec: Vec::new(),
+            generate: None,
         }
     }
 
@@ -322,5 +369,34 @@ mod tests {
 
         assert!(options.unified);
         assert_eq!(options.pathspec, vec!["src/cli.rs".to_string()]);
+    }
+
+    #[test]
+    fn bare_invocation_has_no_generate_subcommand() {
+        let cli = Cli::try_parse_from(["scry"]).expect("bare invocation should parse");
+        assert!(cli.generate.is_none());
+    }
+
+    #[test]
+    fn generate_completions_parses_shell() {
+        let cli = Cli::try_parse_from(["scry", "generate-completions", "zsh"])
+            .expect("generate-completions should parse");
+        assert!(matches!(
+            cli.generate,
+            Some(GenerateCommand::GenerateCompletions { shell: Shell::Zsh })
+        ));
+    }
+
+    #[test]
+    fn generate_man_parses() {
+        let cli = Cli::try_parse_from(["scry", "generate-man"]).expect("generate-man should parse");
+        assert!(matches!(cli.generate, Some(GenerateCommand::GenerateMan)));
+    }
+
+    #[test]
+    fn the_cli_definition_is_valid() {
+        // Catches clap derive misconfiguration (conflicting args, bad subcommand
+        // wiring) at test time rather than first runtime invocation.
+        Cli::command().debug_assert();
     }
 }
