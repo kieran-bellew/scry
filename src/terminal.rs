@@ -52,9 +52,14 @@ const WATCH_DEBOUNCE_BASE_MS: u64 = 400;
 /// (e.g. a long-held `index.lock`) backs off to roughly this before retrying.
 const WATCH_DEBOUNCE_MAX_MS: u64 = 30_000;
 
+// `Send + Sync` so the worker thread (see `ReviewSession::run`) can borrow these
+// closures across a `std::thread::scope`. A shared `&dyn Fn` is `Send` only when
+// the closure is `Sync`; the rebuild work itself runs on the worker, so the
+// closure must be `Send` too. The closures built in `lib.rs` capture only a
+// `PathBuf`, so they satisfy both bounds without changes there.
 pub(crate) type RebuildFileViews<'a> =
-    dyn Fn(&ResolvedComparison) -> Result<Vec<DiffFileView>> + 'a;
-pub(crate) type ReresolveComparison<'a> = dyn Fn() -> Result<ResolvedComparison> + 'a;
+    dyn Fn(&ResolvedComparison) -> Result<Vec<DiffFileView>> + Send + Sync + 'a;
+pub(crate) type ReresolveComparison<'a> = dyn Fn() -> Result<ResolvedComparison> + Send + Sync + 'a;
 
 /// Owns the full event-loop state: the file views, the active and original
 /// comparisons, the scope flag, the review/note stores, the highlight cache,
@@ -96,8 +101,76 @@ enum EffectOutcome {
     Continue,
     /// Quit was requested; break the loop.
     Quit,
-    /// A full refresh was requested; arm a forced refresh this iteration.
+    /// A full refresh was requested; dispatch it to the rebuild worker.
     Refresh,
+    /// A commit-overlay pick was made; dispatch its rebuild to the worker,
+    /// carrying the new comparison and whether it narrows to a single commit.
+    /// Boxed: `RebuildJob` is large (it owns a `ResolvedComparison`).
+    Rescope(Box<RebuildJob>),
+}
+
+/// Spinner glyphs cycled in the footer while a rebuild is in flight. Braille
+/// dots animate smoothly in any monospace TTY font.
+const SPINNER_FRAMES: &[&str] = &[
+    "\u{280B}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283C}", "\u{2834}", "\u{2826}", "\u{2827}",
+    "\u{2807}", "\u{280F}",
+];
+/// Poll timeout while a rebuild is pending: short enough to animate the spinner
+/// and notice the worker result promptly, without busy-spinning.
+const REBUILD_POLL_INTERVAL_MS: u64 = 80;
+
+/// Why a rebuild was requested. The trigger decides how the worker result is
+/// applied on the UI thread (refresh re-anchors in place; the scope variants
+/// adopt a new comparison and reload the scope-keyed stores).
+#[derive(Clone)]
+enum RebuildTrigger {
+    /// `R` keypress or the filesystem watcher: rebuild the current scope.
+    /// `force` re-applies even when content hashes match; `watch` first
+    /// re-resolves the comparison on the worker (refs may have moved).
+    Refresh { force: bool, watch: bool },
+    /// A commit (or the original-comparison entry) was picked in the overlay.
+    /// On success the UI thread pushes scope history and adopts the comparison.
+    PickCommit { scoped: bool, allow_empty: bool },
+    /// Backspace/`-`: pop scope history. `restore` is the entry to put back if
+    /// the rebuild fails, so a transient error isn't destructive.
+    ScopeBack {
+        scoped: bool,
+        restore: (ResolvedComparison, bool),
+    },
+}
+
+/// A rebuild dispatched to the worker. `comparison` is the target to diff
+/// against; for a watch refresh the worker may re-resolve and replace it.
+#[derive(Clone)]
+struct RebuildJob {
+    comparison: ResolvedComparison,
+    trigger: RebuildTrigger,
+}
+
+/// A request sent over the channel to the worker thread.
+struct RebuildRequest {
+    /// Monotonic id: the UI thread ignores results whose seq doesn't match the
+    /// in-flight request (a superseded rebuild's late result is dropped).
+    seq: u64,
+    job: RebuildJob,
+}
+
+/// The worker's reply: the rebuilt file views (or an error), plus the resolved
+/// comparison actually built against (a watch refresh may have re-resolved it).
+struct RebuildResponse {
+    seq: u64,
+    job: RebuildJob,
+    /// `Some` when a watch refresh re-resolved to a moved comparison; the UI
+    /// thread adopts it and reloads the scope-keyed stores. `None` otherwise.
+    resolved: Option<ResolvedComparison>,
+    result: Result<Vec<DiffFileView>>,
+}
+
+/// In-flight rebuild tracked by the UI thread while the worker runs.
+struct PendingRebuild {
+    seq: u64,
+    /// Spinner frame index, advanced each poll while pending.
+    spinner_frame: usize,
 }
 
 /// Most recent commits offered when the comparison range itself is empty.
@@ -293,24 +366,76 @@ where
     // `terminal.draw(...)?` / `terminal.size()?` propagate into anyhow::Result.
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    /// Drive the event loop: poll input, dispatch to `app`, run the debounced
-    /// watcher, re-resolve/refresh on ref movement, and redraw as needed.
+    /// Drive the event loop on a worker-backed rebuild model.
+    ///
+    /// Diff rebuilds (refresh / commit-pick / scope-back) run on a dedicated
+    /// worker thread so the TUI never freezes while git churns: the UI thread
+    /// dispatches a [`RebuildJob`] over a channel, shows a footer spinner, and
+    /// keeps the *old* views fully scrollable/interactive until the worker
+    /// replies. When the result arrives it is applied on the UI thread (state
+    /// mutation stays here, deterministic), and terminal input that piled up
+    /// during the rebuild is drained so a burst of stale keys isn't replayed
+    /// onto the freshly-swapped state.
+    ///
+    /// Startup is intentionally *not* worker-backed: the initial file views are
+    /// built in `lib.rs` before this loop, so there is no startup rebuild to
+    /// offload — only the three runtime triggers go async.
     fn run(&mut self) -> Result<()> {
+        // The worker borrows only the rebuild/re-resolve closures (both
+        // `Send + Sync` for the session lifetime), never `self`. A scoped thread
+        // lets it hold those `'a` references without making them `'static`.
+        let rebuild = self.rebuild;
+        let reresolve = self.reresolve;
+
+        std::thread::scope(|scope| -> Result<()> {
+            let (request_tx, request_rx) = mpsc::channel::<RebuildRequest>();
+            let (response_tx, response_rx) = mpsc::channel::<RebuildResponse>();
+
+            scope.spawn(move || {
+                rebuild_worker(request_rx, &response_tx, rebuild, reresolve);
+            });
+
+            let result = self.event_loop(&request_tx, &response_rx);
+            // Drop the request sender so the worker's recv loop ends and the
+            // scoped thread joins cleanly when this closure returns.
+            drop(request_tx);
+            result
+        })
+    }
+
+    /// The actual event loop, parameterized over the worker channels.
+    fn event_loop(
+        &mut self,
+        request_tx: &mpsc::Sender<RebuildRequest>,
+        response_rx: &Receiver<RebuildResponse>,
+    ) -> Result<()> {
         self.draw()?;
 
         let mut pending_change_at: Option<Instant> = None;
         // Exponential backoff window for watch rebuilds: starts at the base,
         // doubles (capped) after each failed rebuild, resets to base on success.
         let mut debounce_ms = WATCH_DEBOUNCE_BASE_MS;
+        // The in-flight rebuild, if any. While `Some`, new rebuild triggers are
+        // suppressed (the worker handles one at a time) and the spinner runs.
+        let mut pending: Option<PendingRebuild> = None;
+        // Monotonic request id so a superseded rebuild's late result is ignored.
+        let mut next_seq: u64 = 0;
+
         loop {
             let mut needs_redraw = false;
-            let mut refresh_requested = false;
-            let mut watch_triggered = false;
-            // A keyboard-initiated refresh (R) forces a re-apply even when
-            // content hashes match, so the user always gets a fresh diff.
-            let mut force_refresh = false;
+            // Triggered rebuild jobs collected this iteration; dispatched after
+            // input handling so a single iteration can produce at most one.
+            let mut requested_job: Option<RebuildJob> = None;
 
-            if event::poll(Duration::from_millis(EVENT_POLL_INTERVAL_MS))
+            // Poll faster while a rebuild is pending so the spinner animates and
+            // the worker result is picked up promptly.
+            let poll_ms = if pending.is_some() {
+                REBUILD_POLL_INTERVAL_MS
+            } else {
+                EVENT_POLL_INTERVAL_MS
+            };
+
+            if event::poll(Duration::from_millis(poll_ms))
                 .context("failed to poll terminal events")?
             {
                 match event::read().context("failed to read terminal event")? {
@@ -333,9 +458,15 @@ where
                             EffectOutcome::Continue => {}
                             EffectOutcome::Quit => break,
                             EffectOutcome::Refresh => {
-                                refresh_requested = true;
-                                force_refresh = true;
+                                requested_job = Some(RebuildJob {
+                                    comparison: self.current_comparison.clone(),
+                                    trigger: RebuildTrigger::Refresh {
+                                        force: true,
+                                        watch: false,
+                                    },
+                                });
                             }
+                            EffectOutcome::Rescope(job) => requested_job = Some(*job),
                         }
                     }
                     Event::Mouse(mouse) => {
@@ -345,7 +476,7 @@ where
                         if let Effect::PickCommit(picked) =
                             handle_mouse(mouse, &self.files, &mut self.app, columns, rows)
                         {
-                            self.apply_commit_pick(picked);
+                            requested_job = self.prepare_commit_pick(picked);
                         }
                         needs_redraw = true;
                     }
@@ -366,87 +497,80 @@ where
                 }
             }
 
-            if let Some(changed_at) = pending_change_at
+            // A debounced watch change arms a refresh job — but only when no
+            // rebuild is already in flight (the worker handles one at a time;
+            // the change stays armed and fires once the current one lands).
+            if pending.is_none()
+                && requested_job.is_none()
+                && let Some(changed_at) = pending_change_at
                 && changed_at.elapsed() >= Duration::from_millis(debounce_ms)
             {
                 pending_change_at = None;
                 // A historical commit cannot change on disk: watch-triggered
                 // rebuilds are dropped while scoped (manual refresh still works).
                 if !self.commit_scoped {
-                    refresh_requested = true;
-                    watch_triggered = true;
+                    requested_job = Some(RebuildJob {
+                        comparison: self.current_comparison.clone(),
+                        trigger: RebuildTrigger::Refresh {
+                            force: false,
+                            watch: true,
+                        },
+                    });
                 }
             }
 
-            // Watch refreshes re-resolve the comparison first: a branch switch,
-            // a new commit, or a reset moves the refs, and rebuilding against
-            // the startup commits would silently diff the wrong thing.
-            let mut refs_did_move = false;
-            if refresh_requested
-                && watch_triggered
-                && !self.commit_scoped
-                && let Ok(fresh) = (self.reresolve)()
-                && refs_moved(&self.current_comparison, &fresh)
-            {
-                // Adopt the fresh comparison and reload its scope-keyed stores
-                // (best-effort). The refresh below rebuilds against it —
-                // including clearing to an empty diff once every change has been
-                // committed in an `--only-uncommitted` view, which the old
-                // scope-apply path refused to do (its empty-result guard left
-                // the stale diff up).
-                if let Ok(store) = ReviewStore::load(self.repo_root, &fresh) {
-                    self.review_store = store;
+            // Dispatch a newly-requested rebuild to the worker — unless one is
+            // already in flight, in which case it is dropped (R is idempotent;
+            // a scope change while rebuilding is rare and the user can retry).
+            if let Some(job) = requested_job {
+                if pending.is_some() {
+                    self.app.notice = Some("rebuild already in progress…".to_string());
+                    needs_redraw = true;
+                } else {
+                    next_seq += 1;
+                    let seq = next_seq;
+                    // Send may fail only if the worker died; treat as fatal.
+                    request_tx
+                        .send(RebuildRequest { seq, job })
+                        .context("rebuild worker is gone")?;
+                    pending = Some(PendingRebuild {
+                        seq,
+                        spinner_frame: 0,
+                    });
+                    needs_redraw = true;
                 }
-                if let Ok(store) = NoteStore::load(self.repo_root, &fresh) {
-                    self.note_store = store;
-                }
-                // Re-key the session store so a later quit saves under the new
-                // scope. Position is carried by the refresh below (path match),
-                // so no restore here.
-                self.session_store = SessionStore::load(self.repo_root, &fresh);
-                self.app
-                    .push_log(format!("refs moved — re-resolved: {}", fresh.summary));
-                self.current_comparison = fresh;
-                self.highlight_cache.borrow_mut().invalidate();
-                refs_did_move = true;
             }
 
-            if refresh_requested {
-                // Surface the in-flight rebuild so a slow refresh doesn't look
-                // like a hang. Drawn immediately (the rebuild blocks the loop).
-                self.app.notice = Some("rebuilding…".to_string());
-                self.draw()?;
-                match self.refresh(force_refresh || refs_did_move) {
-                    Ok(true) => {
-                        // Files are identified by index in the cache, and a
-                        // rebuild can reshuffle every index — drop the cache.
-                        self.highlight_cache.borrow_mut().invalidate();
-                        let count = self.files.len();
-                        self.app
-                            .push_log(format!("refreshed: {count} file(s) in diff"));
-                        self.app.notice = None;
-                        debounce_ms = WATCH_DEBOUNCE_BASE_MS;
-                        needs_redraw = true;
+            // Advance the spinner and pick up the worker result, if any.
+            if let Some(state) = pending.as_mut() {
+                state.spinner_frame = state.spinner_frame.wrapping_add(1);
+                let frame = SPINNER_FRAMES[state.spinner_frame % SPINNER_FRAMES.len()];
+                self.app.notice = Some(format!("{frame} rebuilding…"));
+                needs_redraw = true;
+
+                // Drain to the freshest response for this seq; ignore stale ones
+                // from a superseded request (defensive — only one is in flight).
+                let mut latest: Option<RebuildResponse> = None;
+                while let Ok(response) = response_rx.try_recv() {
+                    if response.seq == state.seq {
+                        latest = Some(response);
                     }
-                    Ok(false) => {
-                        // No content change — clear the rebuilding notice and
-                        // reset backoff (the watch is healthy).
-                        self.app.notice = None;
-                        debounce_ms = WATCH_DEBOUNCE_BASE_MS;
-                        needs_redraw = true;
+                }
+                if let Some(response) = latest {
+                    pending = None;
+                    self.app.notice = None;
+                    let outcome = self.apply_rebuild_response(response, &mut debounce_ms);
+                    // After swapping in the new state, discard any terminal input
+                    // that queued up while the worker was busy, so stale keypresses
+                    // aren't applied to the freshly-swapped views.
+                    if outcome.applied {
+                        self.drain_pending_input()?;
                     }
-                    // Transient failures (e.g. git index.lock mid-commit) keep
-                    // the current view. Surface the failure to the footer notice
-                    // (not just the closed log), back off exponentially, and
-                    // re-arm the debounce window to retry.
-                    Err(error) => {
-                        let notice = format!("refresh failed (retrying): {error:#}");
-                        self.app.push_log(notice.clone());
-                        self.app.notice = Some(notice);
-                        debounce_ms = (debounce_ms * 2).min(WATCH_DEBOUNCE_MAX_MS);
-                        needs_redraw = true;
+                    // A failed watch refresh re-arms the debounce to retry.
+                    if outcome.rearm_watch {
                         pending_change_at = Some(Instant::now());
                     }
+                    needs_redraw = true;
                 }
             }
 
@@ -455,6 +579,19 @@ where
             }
         }
 
+        Ok(())
+    }
+
+    /// Discard terminal input events already queued (non-blocking) so a burst of
+    /// keys typed against the old views during a rebuild isn't replayed onto the
+    /// just-swapped state. Resize events are kept (a pending resize must still
+    /// reflow) by triggering a redraw via the caller's normal path on the next
+    /// iteration; here we simply drop everything queued right now.
+    fn drain_pending_input(&self) -> Result<()> {
+        while event::poll(Duration::from_millis(0)).context("failed to poll terminal events")? {
+            // Reading clears the event from the queue; the value is discarded.
+            let _ = event::read().context("failed to read terminal event")?;
+        }
         Ok(())
     }
 
@@ -535,15 +672,27 @@ where
                     }
                 }
             }
-            Effect::PickCommit(picked) => self.apply_commit_pick(picked),
-            Effect::ScopeBack => self.scope_back(),
+            Effect::PickCommit(picked) => {
+                if let Some(job) = self.prepare_commit_pick(picked) {
+                    return Ok(EffectOutcome::Rescope(Box::new(job)));
+                }
+            }
+            Effect::ScopeBack => {
+                if let Some(job) = self.prepare_scope_back() {
+                    return Ok(EffectOutcome::Rescope(Box::new(job)));
+                }
+            }
         }
         Ok(EffectOutcome::Continue)
     }
 
-    /// Resolve and apply a commit-overlay pick, narrowing the scope to a single
-    /// commit or restoring the original comparison. Logs and bails on failure.
-    fn apply_commit_pick(&mut self, picked: CommitListItem) {
+    /// Resolve a commit-overlay pick into a [`RebuildJob`] for the worker. The
+    /// git resolution (`resolve_commit_comparison`) is cheap (a rev-parse) and
+    /// stays on the UI thread; the expensive diff build is what the worker does.
+    /// Returns `None` (logging a notice) when resolution fails — no job is
+    /// dispatched. State mutation (scope history, `current_comparison`) is
+    /// deferred to [`apply_rebuild_response`] once the rebuild succeeds.
+    fn prepare_commit_pick(&mut self, picked: CommitListItem) -> Option<RebuildJob> {
         let target = match &picked {
             CommitListItem::Original { .. } => Ok((self.original_comparison.clone(), false)),
             CommitListItem::Commit(entry) => resolve_commit_comparison(self.repo_root, entry)
@@ -555,60 +704,37 @@ where
                 let notice = format!("scope switch failed: {error:#}");
                 self.app.push_log(notice.clone());
                 self.app.notice = Some(notice);
-                return;
+                return None;
             }
         };
         // Restoring the original may land on a clean tree (the empty state
         // handles it); scoping into a commit still refuses an empty diff.
         let allow_empty = !scoped;
-        match self.apply_scope(&new_comparison, allow_empty) {
-            Ok(true) => {
-                // Remember where we were so backspace/- can return to it.
-                self.scope_history
-                    .push((self.current_comparison.clone(), self.commit_scoped));
-                self.commit_scoped = scoped;
-                self.current_comparison = new_comparison;
-                // New file set: cached styled ranges are index-keyed, now stale.
-                self.highlight_cache.borrow_mut().invalidate();
-                self.app
-                    .push_log(format!("scope: {}", self.current_comparison.summary));
-            }
-            Ok(false) => {
-                self.app.notice = Some(format!("no changed files in {}", new_comparison.summary));
-            }
-            Err(error) => {
-                let notice = format!("scope switch failed: {error:#}");
-                self.app.push_log(notice.clone());
-                self.app.notice = Some(notice);
-            }
-        }
+        Some(RebuildJob {
+            comparison: new_comparison,
+            trigger: RebuildTrigger::PickCommit {
+                scoped,
+                allow_empty,
+            },
+        })
     }
 
-    /// Pop the scope history and return to the previously selected comparison
-    /// (browser-back semantics for `b` commit scoping).
-    fn scope_back(&mut self) {
+    /// Pop the scope history and return a [`RebuildJob`] for the previous
+    /// comparison (browser-back semantics for `b` commit scoping). The popped
+    /// entry is carried in the trigger so [`apply_rebuild_response`] can put it
+    /// back if the rebuild fails. Returns `None` when the history is empty.
+    fn prepare_scope_back(&mut self) -> Option<RebuildJob> {
         let Some((previous, scoped)) = self.scope_history.pop() else {
             self.app.notice = Some("no previous scope".to_string());
-            return;
+            return None;
         };
-        match self.apply_scope(&previous, true) {
-            Ok(_) => {
-                self.commit_scoped = scoped;
-                self.current_comparison = previous;
-                self.highlight_cache.borrow_mut().invalidate();
-                self.app.push_log(format!(
-                    "scope: back to {}",
-                    self.current_comparison.summary
-                ));
-            }
-            Err(error) => {
-                // Restore the entry so a transient failure isn't destructive.
-                self.scope_history.push((previous, scoped));
-                let notice = format!("scope back failed: {error:#}");
-                self.app.push_log(notice.clone());
-                self.app.notice = Some(notice);
-            }
-        }
+        Some(RebuildJob {
+            comparison: previous.clone(),
+            trigger: RebuildTrigger::ScopeBack {
+                scoped,
+                restore: (previous, scoped),
+            },
+        })
     }
 
     /// Render the current frame, or a placeholder when there are no changes.
@@ -690,12 +816,11 @@ where
             .save(current_file, self.app.scroll_offset);
     }
 
-    /// Rebuild the diff and carry the previous position into the new state.
-    /// Returns false when the rebuilt views are identical to the current ones
-    /// (review keys hash file content), so callers can skip the redraw.
-    fn refresh(&mut self, force: bool) -> Result<bool> {
-        let new_files = (self.rebuild)(&self.current_comparison)?;
-
+    /// Carry worker-built `new_files` into the current scope, preserving the
+    /// previous position. Returns false when the rebuilt views are identical to
+    /// the current ones (review keys hash file content), so callers can skip the
+    /// redraw. `force` (manual `R`) applies even when hashes match.
+    fn apply_refresh(&mut self, new_files: Vec<DiffFileView>, force: bool) -> bool {
         // force: a manual refresh (R) rebuilds even when review keys (content
         // hashes) match, so the user always gets a fresh diff on demand.
         let unchanged = !force
@@ -705,7 +830,7 @@ where
                 .zip(self.files.iter())
                 .all(|(new, old)| new.review_key == old.review_key);
         if unchanged {
-            return Ok(false);
+            return false;
         }
 
         let current_path = self
@@ -717,11 +842,11 @@ where
         let flags = self.review_store.changed_since_review_flags(&new_files);
         self.app.set_changed_since_review(flags);
         self.files = new_files;
-        Ok(true)
+        true
     }
 
-    /// Re-scope the review to `new_comparison`: rebuild the file views, reload
-    /// the comparison-keyed review and note stores, and reset the app state
+    /// Re-scope the review to `new_comparison` using worker-built `new_files`:
+    /// reload the comparison-keyed review and note stores and reset app state
     /// (preserving view prefs via `AppState::rebuilt`). Unless `allow_empty`,
     /// returns false — leaving everything untouched — when the new scope has no
     /// changed files, so scoping *into* an empty commit is refused; going back
@@ -730,9 +855,9 @@ where
     fn apply_scope(
         &mut self,
         new_comparison: &ResolvedComparison,
+        new_files: Vec<DiffFileView>,
         allow_empty: bool,
     ) -> Result<bool> {
-        let new_files = (self.rebuild)(new_comparison)?;
         if new_files.is_empty() && !allow_empty {
             return Ok(false);
         }
@@ -749,6 +874,193 @@ where
         self.files = new_files;
         restore_session_position(&mut self.app, &self.files, self.session_store.state());
         Ok(true)
+    }
+
+    /// Apply a worker [`RebuildResponse`] on the UI thread (all state mutation
+    /// stays here, deterministic). Dispatches on the trigger that produced it:
+    /// a refresh re-anchors in place; the scope variants adopt a new comparison
+    /// and reload the scope-keyed stores. Errors keep the current view and are
+    /// surfaced to the footer; a watch refresh re-arms the debounce to retry.
+    fn apply_rebuild_response(
+        &mut self,
+        response: RebuildResponse,
+        debounce_ms: &mut u64,
+    ) -> RebuildOutcome {
+        let RebuildResponse {
+            job,
+            resolved,
+            result,
+            ..
+        } = response;
+
+        let new_files = match result {
+            Ok(files) => files,
+            Err(error) => {
+                // Transient failures (e.g. git index.lock mid-commit) keep the
+                // current view. Surface to the footer notice (not just the log).
+                let notice = format!("rebuild failed (retrying): {error:#}");
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+                let rearm = matches!(job.trigger, RebuildTrigger::Refresh { watch: true, .. });
+                if rearm {
+                    *debounce_ms = (*debounce_ms * 2).min(WATCH_DEBOUNCE_MAX_MS);
+                }
+                return RebuildOutcome {
+                    applied: false,
+                    rearm_watch: rearm,
+                };
+            }
+        };
+
+        match job.trigger.clone() {
+            RebuildTrigger::Refresh { force, watch: _ } => {
+                // A watch refresh that re-resolved adopts the fresh comparison
+                // and reloads the scope-keyed stores (best-effort) before the
+                // file swap — including clearing to an empty diff once every
+                // change is committed in an `--only-uncommitted` view.
+                if let Some(fresh) = resolved {
+                    if let Ok(store) = ReviewStore::load(self.repo_root, &fresh) {
+                        self.review_store = store;
+                    }
+                    if let Ok(store) = NoteStore::load(self.repo_root, &fresh) {
+                        self.note_store = store;
+                    }
+                    self.session_store = SessionStore::load(self.repo_root, &fresh);
+                    self.app
+                        .push_log(format!("refs moved — re-resolved: {}", fresh.summary));
+                    self.current_comparison = fresh;
+                }
+                // A re-resolve forces a re-anchor (the file set changed out from
+                // under us), matching the old refs-moved behavior.
+                let force_apply = force || resolved_force(&job);
+                if self.apply_refresh(new_files, force_apply) {
+                    // Files are index-keyed in the cache; a rebuild can reshuffle
+                    // every index — drop the cache.
+                    self.highlight_cache.borrow_mut().invalidate();
+                    let count = self.files.len();
+                    self.app
+                        .push_log(format!("refreshed: {count} file(s) in diff"));
+                }
+                *debounce_ms = WATCH_DEBOUNCE_BASE_MS;
+                RebuildOutcome {
+                    applied: true,
+                    rearm_watch: false,
+                }
+            }
+            RebuildTrigger::PickCommit {
+                scoped,
+                allow_empty,
+            } => {
+                match self.apply_scope(&job.comparison, new_files, allow_empty) {
+                    Ok(true) => {
+                        // Remember where we were so backspace/- can return to it.
+                        self.scope_history
+                            .push((self.current_comparison.clone(), self.commit_scoped));
+                        self.commit_scoped = scoped;
+                        self.current_comparison = job.comparison.clone();
+                        // New file set: index-keyed styled ranges are stale.
+                        self.highlight_cache.borrow_mut().invalidate();
+                        self.app
+                            .push_log(format!("scope: {}", self.current_comparison.summary));
+                    }
+                    Ok(false) => {
+                        self.app.notice =
+                            Some(format!("no changed files in {}", job.comparison.summary));
+                    }
+                    Err(error) => {
+                        let notice = format!("scope switch failed: {error:#}");
+                        self.app.push_log(notice.clone());
+                        self.app.notice = Some(notice);
+                    }
+                }
+                RebuildOutcome {
+                    applied: true,
+                    rearm_watch: false,
+                }
+            }
+            RebuildTrigger::ScopeBack { scoped, restore } => {
+                match self.apply_scope(&job.comparison, new_files, true) {
+                    Ok(_) => {
+                        self.commit_scoped = scoped;
+                        self.current_comparison = job.comparison.clone();
+                        self.highlight_cache.borrow_mut().invalidate();
+                        self.app.push_log(format!(
+                            "scope: back to {}",
+                            self.current_comparison.summary
+                        ));
+                    }
+                    Err(error) => {
+                        // Restore the popped entry so a transient failure isn't
+                        // destructive (the user can retry backspace/-).
+                        self.scope_history.push(restore);
+                        let notice = format!("scope back failed: {error:#}");
+                        self.app.push_log(notice.clone());
+                        self.app.notice = Some(notice);
+                    }
+                }
+                RebuildOutcome {
+                    applied: true,
+                    rearm_watch: false,
+                }
+            }
+        }
+    }
+}
+
+/// Whether a refresh response carried a re-resolved comparison — which means
+/// the file set changed out from under us and `apply_refresh` must re-anchor
+/// even if content hashes happen to match.
+fn resolved_force(job: &RebuildJob) -> bool {
+    matches!(job.trigger, RebuildTrigger::Refresh { watch: true, .. })
+}
+
+/// What [`apply_rebuild_response`](ReviewSession::apply_rebuild_response) tells
+/// the loop after applying a worker result.
+struct RebuildOutcome {
+    /// True when new state was swapped in (or attempted) — the loop then drains
+    /// stale queued input. False on a failed rebuild that kept the old view.
+    applied: bool,
+    /// True when a watch refresh failed and the debounce should be re-armed.
+    rearm_watch: bool,
+}
+
+/// The worker thread: receive [`RebuildRequest`]s, run the (git-touching) diff
+/// rebuild off the UI thread, and send a [`RebuildResponse`] back. A watch
+/// refresh re-resolves the comparison first (refs may have moved) and rebuilds
+/// against the fresh range, returning it so the UI thread can adopt it. The loop
+/// ends when the request channel closes (the UI thread drops its sender on exit).
+fn rebuild_worker(
+    request_rx: Receiver<RebuildRequest>,
+    response_tx: &mpsc::Sender<RebuildResponse>,
+    rebuild: &RebuildFileViews<'_>,
+    reresolve: &ReresolveComparison<'_>,
+) {
+    while let Ok(RebuildRequest { seq, mut job }) = request_rx.recv() {
+        let mut resolved: Option<ResolvedComparison> = None;
+
+        // A watch refresh re-resolves first: a branch switch, a new commit, or a
+        // reset moves the refs, and rebuilding against the stale range would
+        // silently diff the wrong thing. Only adopt the fresh comparison when
+        // the refs actually moved (otherwise the in-place refresh suffices).
+        if let RebuildTrigger::Refresh { watch: true, .. } = job.trigger
+            && let Ok(fresh) = reresolve()
+            && refs_moved(&job.comparison, &fresh)
+        {
+            job.comparison = fresh.clone();
+            resolved = Some(fresh);
+        }
+
+        let result = rebuild(&job.comparison);
+        let response = RebuildResponse {
+            seq,
+            job,
+            resolved,
+            result,
+        };
+        if response_tx.send(response).is_err() {
+            // UI thread is gone (session ended) — stop the worker.
+            break;
+        }
     }
 }
 
@@ -989,5 +1301,112 @@ mod tests {
             &comparison("aaa", "bbb"),
             &comparison("zzz", "bbb")
         ));
+    }
+
+    mod worker {
+        use super::comparison;
+        use crate::model::DiffFileView;
+        use crate::terminal::{
+            RebuildFileViews, RebuildJob, RebuildRequest, RebuildResponse, RebuildTrigger,
+            ReresolveComparison, rebuild_worker,
+        };
+        use std::sync::Mutex;
+        use std::sync::mpsc;
+
+        /// Drive `rebuild_worker` for one request and return its response. The
+        /// rebuild closure records the comparison it was handed so the test can
+        /// assert which range was actually diffed.
+        fn run_once(
+            job: RebuildJob,
+            reresolve: &ReresolveComparison<'_>,
+        ) -> (RebuildResponse, Vec<String>) {
+            let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let rebuild: Box<RebuildFileViews<'_>> = Box::new(|target| {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{}..{}", target.base_commit, target.head_commit));
+                Ok::<Vec<DiffFileView>, anyhow::Error>(Vec::new())
+            });
+
+            let (request_tx, request_rx) = mpsc::channel::<RebuildRequest>();
+            let (response_tx, response_rx) = mpsc::channel::<RebuildResponse>();
+            request_tx.send(RebuildRequest { seq: 7, job }).unwrap();
+            // Drop the sender so the worker's recv loop ends after one request.
+            drop(request_tx);
+            rebuild_worker(request_rx, &response_tx, &*rebuild, reresolve);
+
+            let response = response_rx.recv().expect("worker sent a response");
+            // Drop the closure (which borrows `seen`) before taking `seen` out.
+            drop(rebuild);
+            let seen = seen.into_inner().unwrap();
+            (response, seen)
+        }
+
+        #[test]
+        fn non_watch_refresh_builds_against_given_comparison_without_reresolving() {
+            let reresolve: Box<ReresolveComparison<'_>> =
+                Box::new(|| panic!("non-watch refresh must not re-resolve"));
+            let job = RebuildJob {
+                comparison: comparison("aaa", "bbb"),
+                trigger: RebuildTrigger::Refresh {
+                    force: true,
+                    watch: false,
+                },
+            };
+            let (response, seen) = run_once(job, &*reresolve);
+            assert_eq!(response.seq, 7);
+            assert!(response.resolved.is_none());
+            assert_eq!(seen, vec!["aaa..bbb".to_string()]);
+        }
+
+        #[test]
+        fn watch_refresh_adopts_moved_comparison_and_builds_against_it() {
+            // Re-resolve reports refs moved (head bbb -> ccc): the worker should
+            // adopt the fresh comparison and diff against it.
+            let reresolve: Box<ReresolveComparison<'_>> = Box::new(|| Ok(comparison("aaa", "ccc")));
+            let job = RebuildJob {
+                comparison: comparison("aaa", "bbb"),
+                trigger: RebuildTrigger::Refresh {
+                    force: false,
+                    watch: true,
+                },
+            };
+            let (response, seen) = run_once(job, &*reresolve);
+            let resolved = response.resolved.expect("re-resolved comparison adopted");
+            assert_eq!(resolved.head_commit, "ccc");
+            assert_eq!(seen, vec!["aaa..ccc".to_string()]);
+        }
+
+        #[test]
+        fn watch_refresh_keeps_comparison_when_refs_did_not_move() {
+            // Re-resolve returns the same range: no adoption, build in place.
+            let reresolve: Box<ReresolveComparison<'_>> = Box::new(|| Ok(comparison("aaa", "bbb")));
+            let job = RebuildJob {
+                comparison: comparison("aaa", "bbb"),
+                trigger: RebuildTrigger::Refresh {
+                    force: false,
+                    watch: true,
+                },
+            };
+            let (response, seen) = run_once(job, &*reresolve);
+            assert!(response.resolved.is_none());
+            assert_eq!(seen, vec!["aaa..bbb".to_string()]);
+        }
+
+        #[test]
+        fn scope_pick_builds_against_target_without_reresolving() {
+            let reresolve: Box<ReresolveComparison<'_>> =
+                Box::new(|| panic!("scope pick must not re-resolve"));
+            let job = RebuildJob {
+                comparison: comparison("aaa", "ddd"),
+                trigger: RebuildTrigger::PickCommit {
+                    scoped: true,
+                    allow_empty: false,
+                },
+            };
+            let (response, seen) = run_once(job, &*reresolve);
+            assert!(response.resolved.is_none());
+            assert_eq!(seen, vec!["aaa..ddd".to_string()]);
+        }
     }
 }
