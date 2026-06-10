@@ -26,3 +26,14 @@ unicode-width = "0.2.0"
 
 [dev-dependencies]
 tempfile = "3.23.0"
+
+[profile.release]
+# Thin LTO: most of the cross-crate optimization win at a fraction of the
+# compile time of full LTO. codegen-units = 1 trades a bit more compile time
+# for a tighter binary. Keep line-table debug info (debug = 1) so release
+# backtraces stay legible, then strip only the heavy debuginfo from the
+# shipped artifact.
+lto = "thin"
+debug = 1
+codegen-units = 1
+strip = "debuginfo"
