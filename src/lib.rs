@@ -17,6 +17,7 @@ mod model;
 mod note;
 mod render;
 mod review;
+mod session;
 mod syntax;
 mod terminal;
 mod text;

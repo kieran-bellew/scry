@@ -38,6 +38,7 @@ use crate::{
     note::NoteStore,
     render::{RenderCtx, render_empty_state, render_frame},
     review::ReviewStore,
+    session::SessionStore,
 };
 
 /// How long the event loop waits for terminal input before checking for
@@ -73,6 +74,9 @@ struct ReviewSession<'a, B: Backend> {
     scope_history: Vec<(ResolvedComparison, bool)>,
     review_store: ReviewStore,
     note_store: NoteStore,
+    /// Per-scope UI position (current file + scroll), restored on reopen and
+    /// saved on exit. Re-keyed when the comparison scope changes.
+    session_store: SessionStore,
     keybindings: &'a KeyBindings,
     rebuild: &'a RebuildFileViews<'a>,
     reresolve: &'a ReresolveComparison<'a>,
@@ -314,7 +318,10 @@ where
                         needs_redraw = true;
                         match effect {
                             Effect::None => {}
-                            Effect::Quit => break,
+                            Effect::Quit => {
+                                self.save_session();
+                                break;
+                            }
                             Effect::Refresh => {
                                 refresh_requested = true;
                                 force_refresh = true;
@@ -452,6 +459,10 @@ where
                 if let Ok(store) = NoteStore::load(self.repo_root, &fresh) {
                     self.note_store = store;
                 }
+                // Re-key the session store so a later quit saves under the new
+                // scope. Position is carried by the refresh below (path match),
+                // so no restore here.
+                self.session_store = SessionStore::load(self.repo_root, &fresh);
                 self.app
                     .push_log(format!("refs moved — re-resolved: {}", fresh.summary));
                 self.current_comparison = fresh;
@@ -644,6 +655,17 @@ where
         Ok(())
     }
 
+    /// Persist the current file + scroll position for this scope (best-effort;
+    /// see [`SessionStore::save`]). Called on quit so reopening restores it.
+    fn save_session(&mut self) {
+        let current_file = self
+            .files
+            .get(self.app.file_index)
+            .map(|file| file.descriptor.display_path.as_str());
+        self.session_store
+            .save(current_file, self.app.scroll_offset);
+    }
+
     /// Rebuild the diff and carry the previous position into the new state.
     /// Returns false when the rebuilt views are identical to the current ones
     /// (review keys hash file content), so callers can skip the redraw.
@@ -690,13 +712,18 @@ where
         if new_files.is_empty() && !allow_empty {
             return Ok(false);
         }
+        // Persist the outgoing scope's position before re-keying the session
+        // store to the new scope, then restore that scope's saved position.
+        self.save_session();
         self.review_store = ReviewStore::load(self.repo_root, new_comparison)?;
         self.note_store = NoteStore::load(self.repo_root, new_comparison)?;
+        self.session_store = SessionStore::load(self.repo_root, new_comparison);
         let reviewed = self.review_store.reviewed_flags_for_files(&new_files);
         self.app = AppState::rebuilt(&self.app, &new_files, reviewed, None);
         let flags = self.review_store.changed_since_review_flags(&new_files);
         self.app.set_changed_since_review(flags);
         self.files = new_files;
+        restore_session_position(&mut self.app, &self.files, self.session_store.state());
         Ok(true)
     }
 }
@@ -716,6 +743,27 @@ pub(crate) struct InteractiveReview<'a> {
     pub(crate) rebuild: &'a RebuildFileViews<'a>,
     pub(crate) reresolve: &'a ReresolveComparison<'a>,
     pub(crate) prefs: ViewPrefs,
+}
+
+/// Apply a saved [`SessionState`](crate::session::SessionState) to fresh app
+/// state: select the previously-viewed file (matched by display path) and
+/// carry its scroll offset. A no-op when nothing was saved or the file is gone,
+/// so the caller's default first-change position stands.
+fn restore_session_position(
+    app: &mut AppState,
+    files: &[DiffFileView],
+    state: &crate::session::SessionState,
+) {
+    let Some(saved_path) = state.current_file.as_deref() else {
+        return;
+    };
+    if let Some(index) = files
+        .iter()
+        .position(|file| file.descriptor.display_path == saved_path)
+    {
+        app.file_index = index;
+        app.scroll_offset = state.scroll_offset;
+    }
 }
 
 pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<()> {
@@ -791,6 +839,12 @@ pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<
         app.set_changed_since_review(review_store.changed_since_review_flags(&files));
         app.scroll_to_first_change(&files);
 
+        // Restore the last-viewed file + scroll for this comparison scope. The
+        // file is matched by display path so a reordered/renamed diff that no
+        // longer contains it falls back to the first-change position above.
+        let session_store = SessionStore::load(repo_root, comparison);
+        restore_session_position(&mut app, &files, session_store.state());
+
         let mut session = ReviewSession {
             terminal: &mut terminal,
             watching: change_receiver.is_some(),
@@ -801,6 +855,7 @@ pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<
             scope_history: Vec::new(),
             review_store,
             note_store,
+            session_store,
             keybindings: &keybindings,
             rebuild,
             reresolve,
