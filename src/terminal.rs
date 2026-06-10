@@ -32,11 +32,11 @@ use ratatui::{
 use crate::{
     app::{AppState, CommitListItem, Effect, ViewPrefs, handle_keypress, handle_mouse},
     config::{Action, KeyBindings},
-    git::{get_commits_in_range, resolve_commit_comparison},
+    git::{get_commits_in_range, get_recent_commits, resolve_commit_comparison},
     highlight::HighlightCache,
     model::{DiffFileView, LineNumber, ResolvedComparison},
     note::NoteStore,
-    render::{RenderCtx, render_frame},
+    render::{RenderCtx, render_empty_state, render_frame},
     review::ReviewStore,
 };
 
@@ -499,17 +499,31 @@ where
     /// Render the current frame, or a placeholder when there are no changes.
     fn draw(&mut self) -> Result<()> {
         if self.files.is_empty() {
+            let size = self.terminal.size()?;
+            // With nothing to diff, offer recent history to review. Reuse the
+            // commit-overlay state so the existing Modal::Commits navigation /
+            // Enter-to-scope path works (it runs before the empty-files guard
+            // in handle_keypress). Open it once; it persists across frames.
+            if self.app.commit_overlay_view().is_none()
+                && let Ok(commits) =
+                    get_recent_commits(self.repo_root, &self.original_comparison.head_commit, 50)
+                && !commits.is_empty()
+            {
+                self.app
+                    .open_commit_overlay(commits.into_iter().map(CommitListItem::Commit).collect());
+            }
             let refresh_label = self.keybindings.primary_label_for_action(Action::Refresh);
             let quit_label = self.keybindings.primary_label_for_action(Action::Quit);
-            let status = if self.watching {
-                "Watching for changes...".to_string()
-            } else {
-                format!("{refresh_label}: refresh")
-            };
-            let text = Text::from(format!(
-                "No changed files found for {}.\n{}  {}: quit",
-                self.current_comparison.summary, status, quit_label
-            ));
+            let lines = render_empty_state(
+                &self.current_comparison.summary,
+                self.watching,
+                &refresh_label,
+                &quit_label,
+                self.app.commit_overlay_view(),
+                size.width as usize,
+                size.height as usize,
+            );
+            let text = Text::from(lines);
             self.terminal.draw(move |frame| {
                 let area = frame.area();
                 frame.render_widget(Clear, area);

@@ -266,7 +266,7 @@ fn key_legend(keybindings: &KeyBindings) -> String {
 }
 
 /// Grouped keymap for the help overlay, rendered in place of the diff body.
-fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'static>> {
     let label = |action: Action| keybindings.primary_label_for_action(action);
     let pair = |left: Action, right: Action| action_pair_label(keybindings, left, right);
 
@@ -421,6 +421,52 @@ fn commit_overlay_lines(
         lines.push(Line::from(fit_line("", width)));
     }
     lines.truncate(body_line_count);
+    lines
+}
+
+/// The empty state shown when no files have changed: a brand banner plus, when
+/// history is available, a navigable list of recent commits to review.
+pub(crate) fn render_empty_state(
+    comparison_summary: &str,
+    watching: bool,
+    refresh_label: &str,
+    quit_label: &str,
+    commits: Option<(&[CommitListItem], usize)>,
+    columns: usize,
+    rows: usize,
+) -> Vec<Line<'static>> {
+    let accent = Style::default().fg(COLOR_ACCENT);
+    let dim = dir_style();
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
+
+    lines.push(Line::from(fit_line("", columns)));
+    lines.push(Line::styled(
+        fit_line(
+            &format!(
+                "  \u{25c9} scry v{} \u{2014} no changed files in {comparison_summary}",
+                env!("CARGO_PKG_VERSION")
+            ),
+            columns,
+        ),
+        accent.add_modifier(Modifier::BOLD),
+    ));
+    let hint = if watching {
+        format!("  watching for changes\u{2026}     {quit_label}: quit")
+    } else {
+        format!("  {refresh_label}: refresh     {quit_label}: quit")
+    };
+    lines.push(Line::styled(fit_line(&hint, columns), dim));
+    lines.push(Line::from(fit_line("", columns)));
+
+    if let Some((items, selected)) = commits {
+        let remaining = rows.saturating_sub(lines.len()).max(1);
+        lines.extend(commit_overlay_lines(items, selected, columns, remaining));
+    }
+
+    while lines.len() < rows {
+        lines.push(Line::from(fit_line("", columns)));
+    }
+    lines.truncate(rows);
     lines
 }
 
@@ -1779,8 +1825,17 @@ fn render_footer(
     if !search_status_text.is_empty() {
         status_parts.push(search_status_text);
     }
+    // Right-align the version tag; drop it if the status fills the width.
+    let left = status_parts.join("  ");
+    let version = format!("scry v{}", env!("CARGO_PKG_VERSION"));
+    let status_line = if display_width(&left) + display_width(&version) < layout.columns {
+        let pad = layout.columns - display_width(&left) - display_width(&version);
+        format!("{left}{}{version}", " ".repeat(pad))
+    } else {
+        left
+    };
     lines.push(Line::styled(
-        fit_line(&status_parts.join("  "), layout.columns),
+        fit_line(&status_line, layout.columns),
         dir_style(),
     ));
     lines
@@ -1887,12 +1942,32 @@ pub(crate) fn render_frame(
             layout.body_line_count,
         ));
     } else if show_help {
-        let mut overlay = help_lines(keybindings, layout.columns);
-        overlay.truncate(layout.body_line_count);
-        while overlay.len() < layout.body_line_count {
-            overlay.push(Line::from(" ".repeat(layout.columns)));
+        let overlay = help_lines(keybindings, layout.columns);
+        let visible = layout.body_line_count;
+        let total = overlay.len();
+        let max_scroll = total.saturating_sub(visible);
+        let scroll = app.help_scroll().min(max_scroll);
+        let mut shown: Vec<Line<'static>> =
+            overlay.into_iter().skip(scroll).take(visible).collect();
+        // When the keymap is taller than the viewport, replace the last visible
+        // row with a scroll indicator so it's clear there's more (and how).
+        if total > visible {
+            let indicator = format!(
+                "  \u{2191}/\u{2193} scroll  ({}-{}/{})",
+                scroll + 1,
+                (scroll + visible).min(total),
+                total
+            );
+            shown.pop();
+            shown.push(Line::styled(
+                fit_line(&indicator, layout.columns),
+                dir_style(),
+            ));
         }
-        lines.extend(overlay);
+        while shown.len() < visible {
+            shown.push(Line::from(" ".repeat(layout.columns)));
+        }
+        lines.extend(shown);
     } else {
         lines.extend(body_lines);
     }
@@ -2399,5 +2474,62 @@ mod tests {
             get_pane_for_column(layout.right_pane_end_column + 1, &layout),
             None
         );
+    }
+
+    #[test]
+    fn empty_state_fills_terminal_with_and_without_commits() {
+        use super::render_empty_state;
+        use crate::git::CommitEntry;
+
+        let to_grid = |lines: Vec<super::Line<'static>>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect()
+                })
+                .collect()
+        };
+
+        // No history available: banner only.
+        let grid = to_grid(render_empty_state(
+            "main..WORKTREE",
+            true,
+            "R",
+            "q",
+            None,
+            80,
+            20,
+        ));
+        assert_fills_terminal(&grid, 80, 20);
+        assert!(grid.iter().any(|l| l.contains("no changed files")));
+        assert!(grid.iter().any(|l| l.contains("scry v")));
+
+        // With recent commits: the picker fills the body and the width holds.
+        let commits = vec![
+            crate::app::CommitListItem::Commit(CommitEntry {
+                short_sha: "abc1234".to_string(),
+                subject: "do a thing".to_string(),
+                relative_time: "1 day ago".to_string(),
+            }),
+            crate::app::CommitListItem::Commit(CommitEntry {
+                short_sha: "def5678".to_string(),
+                subject: "do another".to_string(),
+                relative_time: "2 days ago".to_string(),
+            }),
+        ];
+        let grid = to_grid(render_empty_state(
+            "main..WORKTREE",
+            false,
+            "R",
+            "q",
+            Some((&commits, 0)),
+            80,
+            20,
+        ));
+        assert_fills_terminal(&grid, 80, 20);
+        assert!(grid.iter().any(|l| l.contains("do a thing")));
     }
 }

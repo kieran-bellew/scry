@@ -257,6 +257,27 @@ pub(crate) fn get_commits_in_range(
     Ok(parse_commit_log(&output))
 }
 
+/// Most recent commits reachable from `head_commit`, newest first (up to
+/// `limit`). Unlike `get_commits_in_range`, this isn't bounded by a base — it
+/// surfaces history when the working tree is clean (e.g. `--only-uncommitted`
+/// with nothing staged), so the empty state can offer commits to review.
+pub(crate) fn get_recent_commits(
+    repo_root: &Path,
+    head_commit: &str,
+    limit: usize,
+) -> Result<Vec<CommitEntry>> {
+    let output = run_git_text(
+        [
+            "log",
+            "--format=%h%x09%s%x09%ar",
+            &format!("--max-count={limit}"),
+            head_commit,
+        ],
+        repo_root,
+    )?;
+    Ok(parse_commit_log(&output))
+}
+
 fn truncate_subject(subject: &str, width: usize) -> String {
     let chars: Vec<char> = subject.chars().collect();
     if chars.len() <= width {

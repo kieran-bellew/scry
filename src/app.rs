@@ -212,7 +212,9 @@ pub(crate) struct Caches {
 pub(crate) enum Modal {
     #[default]
     None,
-    Help,
+    /// Help overlay; payload is the vertical scroll offset (it can exceed the
+    /// viewport on a short terminal).
+    Help(usize),
     Commits(CommitOverlayState),
 }
 
@@ -428,7 +430,15 @@ impl AppState {
 
     /// Whether the help overlay is currently captured.
     pub(crate) fn is_help_visible(&self) -> bool {
-        matches!(self.modal, Modal::Help)
+        matches!(self.modal, Modal::Help(_))
+    }
+
+    /// Vertical scroll offset of the help overlay (0 when help isn't open).
+    pub(crate) fn help_scroll(&self) -> usize {
+        match self.modal {
+            Modal::Help(scroll) => scroll,
+            _ => 0,
+        }
     }
 
     /// Clear hunk focus and the current file's hunk anchor — every scroll or
@@ -1005,7 +1015,7 @@ impl AppState {
                 Effect::None
             }
             Action::Help => {
-                self.modal = Modal::Help;
+                self.modal = Modal::Help(0);
                 Effect::None
             }
             Action::ExpandFold => {
@@ -1264,11 +1274,24 @@ pub(crate) fn handle_keypress(
         return Effect::Quit;
     }
 
-    if matches!(app.modal, Modal::Help) {
-        // Any key dismisses the help overlay (quit still quits).
-        app.modal = Modal::None;
-        if matches!(keybindings.action_for_key(key), Some(Action::Quit)) {
-            return Effect::Quit;
+    if let Modal::Help(scroll) = &mut app.modal {
+        // The help overlay scrolls (it can exceed a short terminal); j/k and
+        // page keys move it, any other key dismisses (quit still quits).
+        let visible = get_body_line_count(rows as usize).max(1);
+        let max_scroll = crate::render::help_lines(keybindings, 1)
+            .len()
+            .saturating_sub(visible);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(max_scroll),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(visible),
+            KeyCode::PageDown => *scroll = (*scroll + visible).min(max_scroll),
+            _ => {
+                app.modal = Modal::None;
+                if matches!(keybindings.action_for_key(key), Some(Action::Quit)) {
+                    return Effect::Quit;
+                }
+            }
         }
         return Effect::None;
     }
@@ -2073,5 +2096,35 @@ mod tests {
 
         app.jump_to_hunk(&files, 40, true);
         assert_eq!(app.file_index, 1);
+    }
+
+    #[test]
+    fn help_overlay_scrolls_then_dismisses() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = vec![create_test_file(&["a"], &["a"])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+        // A short viewport so the keymap overflows and scrolling is meaningful.
+        let rows = 10;
+        let press = |code, app: &mut AppState| {
+            super::handle_keypress(KeyEvent::from(code), &files, app, rows, &keybindings);
+        };
+
+        press(KeyCode::Char('?'), &mut app);
+        assert!(app.is_help_visible());
+        assert_eq!(app.help_scroll(), 0);
+
+        press(KeyCode::Char('j'), &mut app);
+        assert_eq!(app.help_scroll(), 1);
+        press(KeyCode::Char('k'), &mut app);
+        assert_eq!(app.help_scroll(), 0);
+        // Up at the top stays clamped.
+        press(KeyCode::Char('k'), &mut app);
+        assert_eq!(app.help_scroll(), 0);
+
+        // Any non-scroll key dismisses.
+        press(KeyCode::Esc, &mut app);
+        assert!(!app.is_help_visible());
     }
 }
