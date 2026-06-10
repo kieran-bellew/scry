@@ -14,6 +14,7 @@ mod theme;
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+pub(crate) use theme::adjust_color;
 use theme::ui_theme;
 
 use ratatui::{
@@ -676,14 +677,21 @@ fn horizontal_rule(columns: usize) -> Line<'static> {
 }
 
 /// Background tint for a line given its change kind and whether it is focused.
+///
+/// Changed rows use the brighter `*_focused` diff tints when their hunk is
+/// focused. Unchanged context rows of the focused hunk get a subtle wash (the
+/// selected-row background) so the whole focused hunk — including the context
+/// lines that frame it — reads as one block.
 fn tint_for(kind: LineHighlightKind, focused: bool) -> Option<Color> {
-    let palette = &ui_theme().diff;
+    let theme = ui_theme();
+    let palette = &theme.diff;
     match (kind, focused) {
         (LineHighlightKind::Deleted, true) => Some(palette.del_bg_focused),
         (LineHighlightKind::Deleted, false) => Some(palette.del_bg),
         (LineHighlightKind::Added, true) => Some(palette.add_bg_focused),
         (LineHighlightKind::Added, false) => Some(palette.add_bg),
-        (LineHighlightKind::None, _) => None,
+        (LineHighlightKind::None, true) => Some(theme.selected_bg),
+        (LineHighlightKind::None, false) => None,
     }
 }
 

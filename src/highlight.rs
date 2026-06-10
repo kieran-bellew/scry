@@ -56,13 +56,16 @@ fn syntax_for_language(language: &str) -> Option<&'static SyntaxReference> {
 }
 
 /// Map a syntect style to a ratatui style (foreground + modifiers only; the
-/// renderer applies per-line background tints on top).
+/// renderer applies per-line background tints on top). The foreground is routed
+/// through [`crate::render::adjust_color`] so the `NO_COLOR` and 256-color
+/// fallbacks apply to syntax highlighting exactly as they do to the UI theme.
 fn syntect_style_to_ratatui(style: syntect::highlighting::Style) -> Style {
-    let mut mapped = Style::default().fg(Color::Rgb(
+    let foreground = crate::render::adjust_color(Color::Rgb(
         style.foreground.r,
         style.foreground.g,
         style.foreground.b,
     ));
+    let mut mapped = Style::default().fg(foreground);
 
     if style.font_style.contains(FontStyle::BOLD) {
         mapped = mapped.add_modifier(Modifier::BOLD);
