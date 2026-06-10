@@ -434,14 +434,13 @@ pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'s
 
 /// Full-body overlay listing the commits of the comparison range, newest
 /// first, with a selection highlight. Returns exactly `body_line_count` lines.
-/// Background tint for the rows inside a marked commit range (between the
-/// anchor and the highlighted endpoint, exclusive of the endpoint's own
-/// stronger `selected_bg`). A muted slate that sits one step below the
-/// selection highlight so the span reads as "in range" without stealing the
-/// cursor's emphasis. Kept local to the overlay so the shared theme stays
-/// owned by its lane.
+/// Background tint for the rows inside a marked commit range. A muted dark teal
+/// that picks up the accent hue (the left range-bar is the brand accent) so the
+/// span reads as one connected, intentionally-selected region — sitting one step
+/// below the endpoint's stronger neutral `selected_bg`. Kept local to the
+/// overlay so the shared theme stays owned by its lane.
 fn commit_range_span_bg() -> Color {
-    Color::Rgb(30, 34, 48)
+    Color::Rgb(22, 38, 42)
 }
 
 fn commit_overlay_lines(
@@ -476,34 +475,43 @@ fn commit_overlay_lines(
         let is_selected = index == selected;
         let is_anchor = anchor == Some(index);
         let in_span = span.is_some_and(|(lo, hi)| (lo..=hi).contains(&index));
-        // The highlighted endpoint keeps the \u{25b8} caret; the marked anchor
-        // gets a distinct \u{2503} bar so the two ends of a range read apart.
+        // Endpoint (cursor) gets the \u{25b8} caret; the other range end gets a
+        // \u{25c6} diamond, so the two bounds read apart even when far down the
+        // list. Rows between just ride the accent bar.
         let marker = if is_selected {
             "\u{25b8} "
         } else if is_anchor {
-            "\u{2503} "
+            "\u{25c6} "
         } else {
             "  "
         };
-        let text = match item {
-            CommitListItem::Original { label } => format!("  {marker}{label}"),
+        let body = match item {
+            CommitListItem::Original { label } => format!(" {marker}{label}"),
             CommitListItem::Commit(entry) => format!(
-                "  {marker}{}  {}  ({})",
+                " {marker}{}  {}  ({})",
                 entry.short_sha, entry.subject, entry.relative_time
             ),
         };
-        let style = if is_selected {
+        let row_style = if is_selected {
             Style::default()
                 .bg(ui_theme().selected_bg)
                 .add_modifier(Modifier::BOLD)
         } else if in_span {
-            // Range rows between the ends are tinted (not bolded) so the span
-            // is visible without competing with the endpoint highlight.
             Style::default().bg(commit_range_span_bg())
         } else {
             Style::default()
         };
-        lines.push(Line::styled(fit_line(&text, width), style));
+        // A continuous left-edge accent bar ties the whole span together; rows
+        // outside a range get a blank gutter so the columns still line up.
+        let (gutter, gutter_style) = if in_span {
+            ("\u{258c}", row_style.fg(ui_theme().accent))
+        } else {
+            (" ", row_style)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(gutter.to_string(), gutter_style),
+            Span::styled(fit_line(&body, width.saturating_sub(1)), row_style),
+        ]));
     }
 
     while lines.len() < body_line_count {
@@ -2711,9 +2719,11 @@ mod tests {
             .join("\n");
         // The header advertises the range key once an anchor is set.
         assert!(joined.contains("review range"), "range hint missing");
-        // The anchor row carries the bar glyph, the endpoint the caret.
-        assert!(joined.contains('\u{2503}'), "anchor marker missing");
+        // The anchor row carries the diamond, the endpoint the caret, and the
+        // span rides a continuous accent left-bar.
+        assert!(joined.contains('\u{25c6}'), "anchor diamond missing");
         assert!(joined.contains('\u{25b8}'), "endpoint caret missing");
+        assert!(joined.contains('\u{258c}'), "range accent bar missing");
     }
 
     #[test]
