@@ -42,6 +42,12 @@ use crate::{
     },
 };
 
+/// Scrollbar glyphs: a solid block for the thumb, a light vertical line for the
+/// track. Both are single-column so they slot into the existing grid without
+/// shifting any content width.
+const SCROLLBAR_THUMB: &str = "\u{2588}"; // █
+const SCROLLBAR_TRACK: &str = "\u{2502}"; // │
+
 const HEADER_LINE_COUNT: usize = 2;
 const FOOTER_LINE_COUNT: usize = 2;
 const FRAME_DIVIDER_LINE_COUNT: usize = 2;
@@ -294,6 +300,64 @@ fn fit_spans_to_width(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'stat
         result.push(Span::raw(" ".repeat(width - used)));
     }
     result
+}
+
+/// Position and length of a scrollbar thumb over a `track_len`-row track, given
+/// how many content rows exist, how many are visible, and the current scroll
+/// offset. Returns `None` when the content fits the viewport (no scrollbar).
+///
+/// The thumb length is proportional to the visible fraction (at least one row),
+/// and its start is proportional to the scroll position, with the last scroll
+/// position pinned to the track bottom so reaching the end always parks the
+/// thumb against the floor.
+fn scrollbar_thumb_range(
+    track_len: usize,
+    total_rows: usize,
+    visible_rows: usize,
+    scroll_offset: usize,
+) -> Option<(usize, usize)> {
+    if track_len == 0 || total_rows <= visible_rows || visible_rows == 0 {
+        return None;
+    }
+    // The early return guarantees total_rows > visible_rows, so max_scroll > 0.
+    let max_scroll = total_rows - visible_rows;
+    let thumb_len = ((visible_rows * track_len) / total_rows).clamp(1, track_len);
+    let scroll_span = track_len - thumb_len;
+    // Round to nearest so intermediate positions don't bias upward.
+    let thumb_start = (scroll_offset * scroll_span + max_scroll / 2) / max_scroll;
+    Some((thumb_start.min(scroll_span), thumb_len))
+}
+
+/// True when track row `row` falls inside the thumb described by `range`.
+fn row_in_thumb(range: Option<(usize, usize)>, row: usize) -> bool {
+    match range {
+        Some((start, len)) => row >= start && row < start + len,
+        None => false,
+    }
+}
+
+/// Overlay a 1-column scrollbar in the rightmost column of each line of a
+/// scrollable region. `lines` are full-width already; this clips each to
+/// `width - 1` columns and appends the thumb/track glyph, preserving the
+/// exact-width invariant. A no-op when the content fits (`range` is `None`) or
+/// the region is too narrow for a track column.
+fn overlay_scrollbar(lines: &mut [Line<'static>], width: usize, range: Option<(usize, usize)>) {
+    if range.is_none() || width < 2 {
+        return;
+    }
+    let thumb_style = Style::default().fg(ui_theme().accent);
+    let track_style = dir_style();
+    for (row, line) in lines.iter_mut().enumerate() {
+        let spans = std::mem::take(&mut line.spans);
+        let mut clipped = fit_spans_to_width(spans, width - 1);
+        let (glyph, style) = if row_in_thumb(range, row) {
+            (SCROLLBAR_THUMB, thumb_style)
+        } else {
+            (SCROLLBAR_TRACK, track_style)
+        };
+        clipped.push(Span::styled(glyph.to_string(), style));
+        *line = Line::from(clipped);
+    }
 }
 
 /// Count, across all files, how many distinct files contain at least one match
@@ -1476,6 +1540,17 @@ fn render_body_rows(
     let highlight_cache = ctx.highlight_cache;
     let noted_lines = ctx.noted_lines;
 
+    // Tree scrollbar thumb: rendered into the tree/body separator column, so
+    // the sidebar gets a thumb without stealing a content column. `None` when
+    // the tree fits the viewport.
+    let tree_thumb = scrollbar_thumb_range(
+        layout.body_line_count,
+        tree_rows.len(),
+        layout.body_line_count,
+        tree_scroll,
+    );
+    let tree_thumb_style = Style::default().fg(ui_theme().accent);
+
     let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(layout.body_line_count);
     for row in 0..layout.body_line_count {
         let display_index = clamped_scroll_offset + row;
@@ -1492,7 +1567,12 @@ fn render_body_rows(
                 collapsed_dirs,
                 width: layout.tree_width,
             }));
-            row_spans.push(Span::styled(TREE_SEPARATOR.to_string(), dir_style()));
+            let (separator_glyph, separator_style) = if row_in_thumb(tree_thumb, row) {
+                (SCROLLBAR_THUMB, tree_thumb_style)
+            } else {
+                (TREE_SEPARATOR, dir_style())
+            };
+            row_spans.push(Span::styled(separator_glyph.to_string(), separator_style));
         }
 
         let body_width = layout.columns.saturating_sub(
@@ -1990,7 +2070,16 @@ pub(crate) fn render_frame(
         max_pane_offsets,
         current_file,
     };
-    let body_lines = render_body_rows(app, files, ctx, &frame_ctx);
+    let mut body_lines = render_body_rows(app, files, ctx, &frame_ctx);
+    // Body scrollbar: a 1-column thumb in the rightmost terminal column,
+    // proportional to the vertical scroll position over all display rows.
+    let body_thumb = scrollbar_thumb_range(
+        layout.body_line_count,
+        display_rows.len(),
+        layout.body_line_count,
+        clamped_scroll_offset,
+    );
+    overlay_scrollbar(&mut body_lines, layout.columns, body_thumb);
 
     let first_visible_line = if display_rows.is_empty() {
         0
@@ -2041,6 +2130,9 @@ pub(crate) fn render_frame(
         while shown.len() < visible {
             shown.push(Line::from(" ".repeat(layout.columns)));
         }
+        // Help-overlay scrollbar: thumb over the full keymap height.
+        let help_thumb = scrollbar_thumb_range(visible, total, visible, scroll);
+        overlay_scrollbar(&mut shown, layout.columns, help_thumb);
         lines.extend(shown);
     } else {
         lines.extend(body_lines);
@@ -2067,9 +2159,9 @@ mod tests {
     use ratatui::text::Span;
 
     use super::{
-        RenderCtx, apply_range_emphasis, emphasis_char_range_in_window, format_pane_line,
-        match_ranges, render_frame, search_match_summary, spans_from_styled_ranges,
-        truncate_keep_tail, version_tag,
+        RenderCtx, SCROLLBAR_THUMB, apply_range_emphasis, emphasis_char_range_in_window,
+        format_pane_line, match_ranges, render_frame, scrollbar_thumb_range, search_match_summary,
+        spans_from_styled_ranges, truncate_keep_tail, version_tag,
     };
     use crate::app::AppState;
     use crate::config::KeyBindings;
@@ -2584,6 +2676,42 @@ mod tests {
             assert!(tag.ends_with(')'), "hash should be parenthesized: {tag}");
             assert!(tag.contains(env!("SCRY_GIT_DESCRIBE")), "tag: {tag}");
         }
+    }
+
+    #[test]
+    fn scrollbar_thumb_range_handles_fit_top_and_bottom() {
+        // Content fits the viewport: no scrollbar.
+        assert_eq!(scrollbar_thumb_range(10, 10, 10, 0), None);
+        assert_eq!(scrollbar_thumb_range(10, 5, 10, 0), None);
+        // 100 rows, 10-row viewport/track. Thumb length ~ visible/total * track.
+        let (start, len) = scrollbar_thumb_range(10, 100, 10, 0).expect("scrollable");
+        assert_eq!(len, 1, "10/100 of a 10-row track rounds to 1");
+        assert_eq!(start, 0, "at the top the thumb sits at row 0");
+        // At the bottom (max scroll = 90) the thumb parks against the floor.
+        let (start, len) = scrollbar_thumb_range(10, 100, 10, 90).expect("scrollable");
+        assert_eq!(start + len, 10, "thumb bottom reaches the track floor");
+        // A degenerate zero-width track yields no thumb.
+        assert_eq!(scrollbar_thumb_range(0, 100, 10, 0), None);
+    }
+
+    #[test]
+    fn body_scrollbar_renders_thumb_and_keeps_width() {
+        // A file far taller than the viewport forces a scrollbar.
+        let lines: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
+        let left: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let right = left.clone();
+        let files = vec![snapshot_file("src/tall.rs", &left, &right, &[5])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        // Keep every line visible so the content is taller than the viewport
+        // and a scrollbar is required.
+        app.prefs.fold_unchanged = false;
+        let grid = render_grid(&app, &files, 80, 24);
+        assert_fills_terminal(&grid, 80, 24);
+        // The thumb glyph appears somewhere in the body region.
+        assert!(
+            grid.iter().any(|line| line.contains(SCROLLBAR_THUMB)),
+            "expected a scrollbar thumb glyph in the body"
+        );
     }
 
     #[test]
