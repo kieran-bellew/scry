@@ -133,9 +133,17 @@ Side-by-side review with the file tree and folded unchanged regions:
 
 ![Side-by-side review with file tree and folds](docs/example_01.png)
 
-Commit-scoped review of a newly added file, with the event log open:
+Unified review with the file tree and folded unchanged regions:
 
-![Commit-scoped review with the event log](docs/example_02.png)
+![Unified review with file tree and folds](docs/example_03.png)
+
+Full-width unified view with the scrollbar thumb and folded context:
+
+![Full-width unified view with scrollbar](docs/example_04.png)
+
+Commit browser with the event log open:
+
+![Commit browser with the event log](docs/example_02.png)
 
 ## Usage
 
