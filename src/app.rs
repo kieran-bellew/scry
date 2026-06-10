@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use regex::{Regex, RegexBuilder};
 
 use crate::{
     config::{Action, KeyBindings},
@@ -118,6 +119,48 @@ pub(crate) enum InputMode {
     Note(String),
 }
 
+/// A compiled query: the single matcher shared by line-index scanning (here),
+/// the cross-file footer summary, and inline highlighting (render layer). Built
+/// once per applied query from the raw pattern plus the regex/case toggles —
+/// literal mode escapes the pattern, regex mode uses it raw, and
+/// case-insensitivity flows through [`RegexBuilder`]. Holding one `Regex` keeps
+/// "what counts as a match" identical everywhere it is consulted.
+#[derive(Clone, Debug)]
+pub(crate) struct SearchMatcher {
+    regex: Regex,
+}
+
+impl SearchMatcher {
+    /// Compile `pattern` honouring the mode flags. Returns the regex's own
+    /// error string on failure so the caller can surface it in the prompt.
+    pub(crate) fn compile(
+        pattern: &str,
+        regex_mode: bool,
+        case_insensitive: bool,
+    ) -> Result<Self, String> {
+        let source = if regex_mode {
+            pattern.to_string()
+        } else {
+            regex::escape(pattern)
+        };
+        RegexBuilder::new(&source)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map(|regex| Self { regex })
+            .map_err(|err| err.to_string())
+    }
+
+    /// The compiled regex, for the render layer's inline highlighting.
+    pub(crate) fn regex(&self) -> &Regex {
+        &self.regex
+    }
+
+    /// Whether `text` contains at least one match (line-level predicate).
+    fn is_match(&self, text: &str) -> bool {
+        self.regex.is_match(text)
+    }
+}
+
 /// A non-empty set of match line indexes for the current file plus the cursor
 /// into them. Constructed only when there is at least one match, so its mere
 /// presence (as `Some`) means "this file has matches" and `current` is always
@@ -172,10 +215,21 @@ impl SearchMatches {
 
 /// Search results that persist after the search prompt closes, so match
 /// highlighting and n/N navigation keep working in Normal mode.
+///
+/// `regex_mode` and `case_sensitive` are toggles set in the search prompt
+/// (defaults: literal pattern, case-*in*sensitive — the simplest "just find
+/// it" behaviour). `matcher` is the compiled query; it and `matches` survive
+/// in lockstep. `error` holds a failed-compile message: on an invalid regex we
+/// keep the *prior* `matcher`/`matches` untouched (so the view does not blank)
+/// and only surface the error — the next valid query clears it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SearchState {
     pub(crate) query: String,
+    matcher: Option<SearchMatcher>,
     matches: Option<SearchMatches>,
+    regex_mode: bool,
+    case_sensitive: bool,
+    error: Option<String>,
 }
 
 /// Persistent view preferences: the knobs seeded from CLI/config at startup
@@ -508,10 +562,21 @@ impl AppState {
         }
     }
 
-    /// The applied search query (empty when none), for render-time match
-    /// highlighting.
-    pub(crate) fn active_search_query(&self) -> &str {
-        &self.search.query
+    /// The compiled matcher for the applied query (`None` when no search is
+    /// active), so the render layer highlights using the exact same regex that
+    /// drives navigation and the cross-file footer summary.
+    pub(crate) fn active_search_matcher(&self) -> Option<&SearchMatcher> {
+        self.search.matcher.as_ref()
+    }
+
+    /// The line/row index of the current `n`/`N` match in the current file, so
+    /// the render layer can give it a distinct (stronger) highlight than the
+    /// other matches. Matches the `BodyRow::Line` index used in the body loop.
+    pub(crate) fn current_search_match_line(&self) -> Option<usize> {
+        self.search
+            .matches
+            .as_ref()
+            .map(SearchMatches::current_line)
     }
 
     /// Clear an applied search: reset the query, drop the cached matches, and
@@ -815,7 +880,15 @@ impl AppState {
         match &self.input_mode {
             InputMode::Note(buffer) => return format!("note: {buffer}"),
             InputMode::Goto(buffer) => return format!("goto: {buffer}"),
-            InputMode::Search(buffer) => return format!("search: /{buffer}"),
+            // Live prompt: show the mode flags and any standing compile error so
+            // an invalid pattern is visible while it is being typed/fixed.
+            InputMode::Search(buffer) => {
+                let prompt = format!("search{}: /{buffer}", self.search_mode_suffix());
+                return match &self.search.error {
+                    Some(error) => format!("{prompt}  (invalid regex: {error})"),
+                    None => prompt,
+                };
+            }
             InputMode::Normal => {}
         }
 
@@ -823,10 +896,11 @@ impl AppState {
             return String::new();
         }
 
+        let suffix = self.search_mode_suffix();
         match &self.search.matches {
-            None => format!("search: /{} (no matches)", self.search.query),
+            None => format!("search{suffix}: /{} (no matches)", self.search.query),
             Some(matches) => format!(
-                "search: /{} ({}/{})",
+                "search{suffix}: /{} ({}/{})",
                 self.search.query,
                 matches.current + 1,
                 matches.len()
@@ -834,15 +908,56 @@ impl AppState {
         }
     }
 
+    /// Compact " [re]"/" [aA]" suffix advertising the active search toggles
+    /// (regex mode and case-sensitivity), empty when both are at their default.
+    fn search_mode_suffix(&self) -> String {
+        let mut flags = Vec::new();
+        if self.search.regex_mode {
+            flags.push("re");
+        }
+        if self.search.case_sensitive {
+            flags.push("aA");
+        }
+        if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(" "))
+        }
+    }
+
     fn refresh_search_matches_for_current_file(&mut self, files: &[DiffFileView]) {
         if self.search.query.is_empty() {
+            self.search.matcher = None;
             self.search.matches = None;
+            self.search.error = None;
             return;
         }
 
+        // (Re)compile from the current query + toggles. On failure keep the
+        // prior matcher/matches so the view doesn't blank; just record the
+        // error for the prompt. A successful compile clears any prior error.
+        match SearchMatcher::compile(
+            &self.search.query,
+            self.search.regex_mode,
+            !self.search.case_sensitive,
+        ) {
+            Ok(matcher) => {
+                self.search.matcher = Some(matcher);
+                self.search.error = None;
+            }
+            Err(error) => {
+                self.search.error = Some(error);
+                return;
+            }
+        }
+
+        let matcher = self
+            .search
+            .matcher
+            .as_ref()
+            .expect("matcher set on successful compile");
         let current_file = &files[self.file_index];
-        let indexes =
-            build_search_match_line_indexes(current_file, &self.search.query, self.prefs.view_mode);
+        let indexes = build_search_match_line_indexes(current_file, matcher, self.prefs.view_mode);
         self.search.matches = SearchMatches::new(indexes, 0);
     }
 
@@ -899,6 +1014,7 @@ impl AppState {
         files: &[DiffFileView],
         forward: bool,
     ) -> Option<(usize, usize)> {
+        let matcher = self.search.matcher.as_ref()?;
         let file_count = files.len();
         (1..file_count)
             .map(|step| {
@@ -909,12 +1025,9 @@ impl AppState {
                 }
             })
             .find_map(|index| {
-                let count = build_search_match_line_indexes(
-                    &files[index],
-                    &self.search.query,
-                    self.prefs.view_mode,
-                )
-                .len();
+                let count =
+                    build_search_match_line_indexes(&files[index], matcher, self.prefs.view_mode)
+                        .len();
                 (count > 0).then_some((index, count))
             })
     }
@@ -1091,6 +1204,29 @@ impl AppState {
         }
 
         if let InputMode::Search(buffer) = &mut self.input_mode {
+            // Ctrl-R toggles literal/regex mode, Ctrl-T toggles
+            // case-sensitivity. Both take effect on the next Enter, and
+            // immediately re-apply when a search is already live so the
+            // preview (and any invalid-regex error) tracks the new mode.
+            let toggle = match key.code {
+                KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search.regex_mode = !self.search.regex_mode;
+                    true
+                }
+                KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search.case_sensitive = !self.search.case_sensitive;
+                    true
+                }
+                _ => false,
+            };
+            if toggle {
+                if !self.search.query.is_empty() {
+                    self.refresh_search_matches_for_current_file(files);
+                    self.scroll_to_current_match(files, rows);
+                }
+                return Some(Effect::None);
+            }
+
             match key.code {
                 KeyCode::Backspace => {
                     let _ = buffer.pop();
@@ -1653,19 +1789,17 @@ pub(crate) fn reconstruct_focused_hunk(
 
 fn build_search_match_line_indexes(
     file: &DiffFileView,
-    query: &str,
+    matcher: &SearchMatcher,
     view_mode: ViewMode,
 ) -> Vec<usize> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-
     if view_mode == ViewMode::Unified {
         return file
             .unified_rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| unified_row_text(file, row).is_some_and(|text| text.contains(query)))
+            .filter(|(_, row)| {
+                unified_row_text(file, row).is_some_and(|text| matcher.is_match(text))
+            })
             .map(|(index, _)| index)
             .collect();
     }
@@ -1676,11 +1810,11 @@ fn build_search_match_line_indexes(
         let left_matches = file
             .left_lines
             .get(line_index)
-            .is_some_and(|line| line.contains(query));
+            .is_some_and(|line| matcher.is_match(line));
         let right_matches = file
             .right_lines
             .get(line_index)
-            .is_some_and(|line| line.contains(query));
+            .is_some_and(|line| matcher.is_match(line));
 
         if left_matches || right_matches {
             match_indexes.push(line_index);
@@ -2110,9 +2244,15 @@ fn handle_modal_mouse(mouse: MouseEvent, app: &mut AppState, rows: u16) -> Effec
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, autoscroll_offset_with_margin, build_search_match_line_indexes, next_match_index,
-        reconstruct_file_diff, reconstruct_focused_hunk,
+        AppState, SearchMatcher, autoscroll_offset_with_margin, build_search_match_line_indexes,
+        next_match_index, reconstruct_file_diff, reconstruct_focused_hunk,
     };
+
+    /// Test helper: compile a literal, case-insensitive matcher (the default
+    /// search mode) for `query`.
+    fn literal_matcher(query: &str) -> SearchMatcher {
+        SearchMatcher::compile(query, false, true).expect("literal pattern always compiles")
+    }
     use crate::model::{
         DiffFileDescriptor, DiffFileView, FileContentSource, PaneOffsets, ViewMode,
     };
@@ -2196,11 +2336,94 @@ mod tests {
             &["one", "two", "right-hit"],
         );
 
-        let left_matches = build_search_match_line_indexes(&file, "left", ViewMode::SideBySide);
-        let right_matches = build_search_match_line_indexes(&file, "right", ViewMode::SideBySide);
+        let left_matches =
+            build_search_match_line_indexes(&file, &literal_matcher("left"), ViewMode::SideBySide);
+        let right_matches =
+            build_search_match_line_indexes(&file, &literal_matcher("right"), ViewMode::SideBySide);
 
         assert_eq!(left_matches, vec![1]);
         assert_eq!(right_matches, vec![2]);
+    }
+
+    #[test]
+    fn case_insensitive_default_matches_mixed_case() {
+        let file = create_test_file(&["Hello World"], &["HELLO world"]);
+        // Default search is case-insensitive: a lowercase query hits both panes.
+        let matcher = SearchMatcher::compile("hello", false, true).unwrap();
+        assert_eq!(
+            build_search_match_line_indexes(&file, &matcher, ViewMode::SideBySide),
+            vec![0]
+        );
+        // Case-sensitive toggle: lowercase query no longer matches.
+        let sensitive = SearchMatcher::compile("hello", false, false).unwrap();
+        assert!(
+            build_search_match_line_indexes(&file, &sensitive, ViewMode::SideBySide).is_empty()
+        );
+    }
+
+    #[test]
+    fn regex_mode_matches_pattern_and_literal_escapes() {
+        let file = create_test_file(&["fn add(x)", "let y = 1;"], &["fn add(x)", "no"]);
+        // Regex mode: word-boundary pattern matches the fn line only.
+        let regex = SearchMatcher::compile(r"fn \w+\(", true, true).unwrap();
+        assert_eq!(
+            build_search_match_line_indexes(&file, &regex, ViewMode::SideBySide),
+            vec![0]
+        );
+        // Literal mode escapes regex metacharacters: "(x)" is a substring search,
+        // not a capture group (which would still match, but the point is that
+        // the unbalanced ")(" below is a *literal* string, not a regex error).
+        let literal = SearchMatcher::compile(")(", false, true).unwrap();
+        let paren_file = create_test_file(&[")( weird"], &[")( weird"]);
+        assert_eq!(
+            build_search_match_line_indexes(&paren_file, &literal, ViewMode::SideBySide),
+            vec![0]
+        );
+        // The same pattern in regex mode is an error (unbalanced paren).
+        assert!(SearchMatcher::compile(")(", true, true).is_err());
+    }
+
+    #[test]
+    fn invalid_regex_keeps_prior_matches_and_sets_error() {
+        let files = vec![create_test_file(&["needle one"], &["needle two"])];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        app.search.regex_mode = true;
+
+        // First, a valid pattern lands one match.
+        app.search.query = "needle".to_string();
+        app.refresh_search_matches_for_current_file(&files);
+        assert_eq!(app.search.matches.as_ref().unwrap().len(), 1);
+        assert!(app.search.error.is_none());
+
+        // Then an invalid pattern: prior matcher + matches stay, error is set.
+        app.search.query = "needle(".to_string();
+        app.refresh_search_matches_for_current_file(&files);
+        assert!(app.search.error.is_some());
+        assert_eq!(app.search.matches.as_ref().unwrap().len(), 1);
+        assert!(app.search.matcher.is_some());
+
+        // A subsequent valid pattern clears the error.
+        app.search.query = "two".to_string();
+        app.refresh_search_matches_for_current_file(&files);
+        assert!(app.search.error.is_none());
+        assert_eq!(app.search.matches.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn apply_search_jumps_to_nearest_match_from_cursor() {
+        // Three matching lines spread out; cursor parked past the first.
+        let lines = &["match a", "x", "x", "match b", "x", "x", "match c"];
+        let files = vec![create_test_file(lines, lines)];
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        // Park the viewport at row 3 (the "match b" line) before applying.
+        app.scroll_offset = 3;
+        app.input_mode = super::InputMode::Search("match".to_string());
+        app.apply_search_input(&files, 40);
+
+        // The first jump lands on the match at/after the cursor (index 1, "b"),
+        // not match #0.
+        assert_eq!(app.search.matches.as_ref().unwrap().current, 1);
+        assert_eq!(app.current_search_match_line(), Some(3));
     }
 
     #[test]
@@ -2291,15 +2514,15 @@ mod tests {
 
         // Deleted row shows base text, added row shows head text.
         assert_eq!(
-            build_search_match_line_indexes(&file, "old-line", ViewMode::Unified),
+            build_search_match_line_indexes(&file, &literal_matcher("old-line"), ViewMode::Unified),
             vec![1]
         );
         assert_eq!(
-            build_search_match_line_indexes(&file, "new-line", ViewMode::Unified),
+            build_search_match_line_indexes(&file, &literal_matcher("new-line"), ViewMode::Unified),
             vec![2]
         );
         assert_eq!(
-            build_search_match_line_indexes(&file, "alpha", ViewMode::Unified),
+            build_search_match_line_indexes(&file, &literal_matcher("alpha"), ViewMode::Unified),
             vec![0]
         );
     }
