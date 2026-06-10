@@ -348,8 +348,19 @@ impl AppState {
     }
 
     /// Switch between side-by-side and unified views. Row indexes differ
-    /// between modes, so hunk focus and search matches are recomputed.
+    /// between modes, so hunk focus and search matches are recomputed, and the
+    /// scroll position is re-anchored to the same content (same recipe as
+    /// `toggle_folds`) so the toggle doesn't jump the viewport.
     pub(crate) fn toggle_view_mode(&mut self, files: &[DiffFileView]) {
+        if files.is_empty() {
+            self.prefs.view_mode = match self.prefs.view_mode {
+                ViewMode::SideBySide => ViewMode::Unified,
+                ViewMode::Unified => ViewMode::SideBySide,
+            };
+            return;
+        }
+        let old_rows = self.current_display_rows(files);
+        let anchor = raw_line_at(&old_rows, self.scroll_offset);
         self.prefs.view_mode = match self.prefs.view_mode {
             ViewMode::SideBySide => ViewMode::Unified,
             ViewMode::Unified => ViewMode::SideBySide,
@@ -358,9 +369,9 @@ impl AppState {
         for anchor in &mut self.hunk_anchor_by_file {
             *anchor = None;
         }
-        if !files.is_empty() {
-            self.refresh_search_matches_for_current_file(files);
-        }
+        self.refresh_search_matches_for_current_file(files);
+        let new_rows = self.current_display_rows(files);
+        self.scroll_offset = display_row_for_line(&new_rows, anchor);
     }
 
     pub(crate) fn reviewed_flags(&self) -> &[bool] {
