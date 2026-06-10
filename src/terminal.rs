@@ -43,9 +43,13 @@ use crate::{
 /// How long the event loop waits for terminal input before checking for
 /// pending filesystem changes.
 const EVENT_POLL_INTERVAL_MS: u64 = 200;
-/// Quiet period after the last filesystem event before the diff is rebuilt,
-/// so bursts of writes (saves, branch switches, agents) trigger one refresh.
-const WATCH_DEBOUNCE_MS: u64 = 400;
+/// Base quiet period after the last filesystem event before the diff is
+/// rebuilt, so bursts of writes (saves, branch switches, agents) trigger one
+/// refresh. This is the floor of the exponential backoff window.
+const WATCH_DEBOUNCE_BASE_MS: u64 = 400;
+/// Ceiling for the exponential backoff window: a repeatedly-failing rebuild
+/// (e.g. a long-held `index.lock`) backs off to roughly this before retrying.
+const WATCH_DEBOUNCE_MAX_MS: u64 = 30_000;
 
 pub(crate) type RebuildFileViews<'a> =
     dyn Fn(&ResolvedComparison) -> Result<Vec<DiffFileView>> + 'a;
@@ -278,6 +282,9 @@ where
         self.draw()?;
 
         let mut pending_change_at: Option<Instant> = None;
+        // Exponential backoff window for watch rebuilds: starts at the base,
+        // doubles (capped) after each failed rebuild, resets to base on success.
+        let mut debounce_ms = WATCH_DEBOUNCE_BASE_MS;
         loop {
             let mut needs_redraw = false;
             let mut refresh_requested = false;
@@ -412,7 +419,7 @@ where
             }
 
             if let Some(changed_at) = pending_change_at
-                && changed_at.elapsed() >= Duration::from_millis(WATCH_DEBOUNCE_MS)
+                && changed_at.elapsed() >= Duration::from_millis(debounce_ms)
             {
                 pending_change_at = None;
                 // A historical commit cannot change on disk: watch-triggered
@@ -453,6 +460,10 @@ where
             }
 
             if refresh_requested {
+                // Surface the in-flight rebuild so a slow refresh doesn't look
+                // like a hang. Drawn immediately (the rebuild blocks the loop).
+                self.app.notice = Some("rebuilding…".to_string());
+                self.draw()?;
                 match self.refresh(force_refresh || refs_did_move) {
                     Ok(true) => {
                         // Files are identified by index in the cache, and a
@@ -461,15 +472,27 @@ where
                         let count = self.files.len();
                         self.app
                             .push_log(format!("refreshed: {count} file(s) in diff"));
+                        self.app.notice = None;
+                        debounce_ms = WATCH_DEBOUNCE_BASE_MS;
                         needs_redraw = true;
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        // No content change — clear the rebuilding notice and
+                        // reset backoff (the watch is healthy).
+                        self.app.notice = None;
+                        debounce_ms = WATCH_DEBOUNCE_BASE_MS;
+                        needs_redraw = true;
+                    }
                     // Transient failures (e.g. git index.lock mid-commit) keep
-                    // the current view; re-arm the debounce window to retry.
+                    // the current view. Surface the failure to the footer notice
+                    // (not just the closed log), back off exponentially, and
+                    // re-arm the debounce window to retry.
                     Err(error) => {
-                        self.app
-                            .push_log(format!("refresh failed (retrying): {error:#}"));
-                        needs_redraw = needs_redraw || self.app.prefs.show_log;
+                        let notice = format!("refresh failed (retrying): {error:#}");
+                        self.app.push_log(notice.clone());
+                        self.app.notice = Some(notice);
+                        debounce_ms = (debounce_ms * 2).min(WATCH_DEBOUNCE_MAX_MS);
+                        needs_redraw = true;
                         pending_change_at = Some(Instant::now());
                     }
                 }
