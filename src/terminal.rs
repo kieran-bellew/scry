@@ -87,6 +87,19 @@ struct ReviewSession<'a, B: Backend> {
     app: AppState,
 }
 
+/// What `apply_effect` tells the run loop to do after carrying out a keypress
+/// effect. Side effects (clipboard, editor, store writes, overlay opening) are
+/// handled inside `apply_effect`; only loop-control signals come back here, so
+/// `run` stays pure scheduling.
+enum EffectOutcome {
+    /// Effect handled; continue the loop normally.
+    Continue,
+    /// Quit was requested; break the loop.
+    Quit,
+    /// A full refresh was requested; arm a forced refresh this iteration.
+    Refresh,
+}
+
 /// Most recent commits offered when the comparison range itself is empty.
 const RECENT_COMMITS_LIMIT: usize = 50;
 
@@ -316,90 +329,13 @@ where
                             self.keybindings,
                         );
                         needs_redraw = true;
-                        match effect {
-                            Effect::None => {}
-                            Effect::Quit => {
-                                self.save_session();
-                                break;
-                            }
-                            Effect::Refresh => {
+                        match self.apply_effect(effect)? {
+                            EffectOutcome::Continue => {}
+                            EffectOutcome::Quit => break,
+                            EffectOutcome::Refresh => {
                                 refresh_requested = true;
                                 force_refresh = true;
                             }
-                            Effect::ReviewToggled(file_index, reviewed) => {
-                                self.review_store.set_reviewed(
-                                    &self.files[file_index].review_key,
-                                    self.files[file_index].descriptor.identity_path(),
-                                    reviewed,
-                                );
-                                self.review_store.persist()?;
-                                let flags =
-                                    self.review_store.changed_since_review_flags(&self.files);
-                                self.app.set_changed_since_review(flags);
-                            }
-                            Effect::OpenEditor(path, line) => {
-                                let notice = open_in_editor(self.repo_root, &path, line);
-                                self.app.push_log(notice.clone());
-                                self.app.notice = Some(notice);
-                            }
-                            Effect::CopyPath(path) => {
-                                let notice = copy_to_clipboard(&path);
-                                self.app.push_log(notice.clone());
-                                self.app.notice = Some(notice);
-                            }
-                            Effect::CopyDiff(label, text) => {
-                                // copy_to_clipboard echoes the copied text in its
-                                // notice (fine for a path); a multi-line diff would
-                                // be unreadable, so report by label + line count.
-                                let lines = text.lines().count();
-                                let _ = copy_to_clipboard(&text);
-                                let notice = format!("copied {label} ({lines} lines)");
-                                self.app.push_log(notice.clone());
-                                self.app.notice = Some(notice);
-                            }
-                            Effect::AddNote(path, line, text) => {
-                                self.note_store.add(&path, line, &text);
-                                self.note_store.persist()?;
-                                let notice = format!("note added at {path}:{line}");
-                                self.app.push_log(notice.clone());
-                                self.app.notice = Some(notice);
-                            }
-                            Effect::ExportNotes => {
-                                let notice = if self.note_store.is_empty() {
-                                    "no notes to export".to_string()
-                                } else {
-                                    let copied = copy_to_clipboard(&self.note_store.export_text());
-                                    format!(
-                                        "exported {} note(s): {}",
-                                        self.note_store.count(),
-                                        copied
-                                    )
-                                };
-                                self.app.push_log(notice.clone());
-                                self.app.notice = Some(notice);
-                            }
-                            Effect::BrowseCommits => {
-                                match build_commit_overlay_items(
-                                    self.repo_root,
-                                    &self.original_comparison,
-                                    self.commit_scoped,
-                                ) {
-                                    Ok(items) if !items.is_empty() => {
-                                        self.app.open_commit_overlay(items)
-                                    }
-                                    Ok(_) => {
-                                        self.app.notice =
-                                            Some("no commits in comparison range".to_string());
-                                    }
-                                    Err(error) => {
-                                        let notice = format!("commit list failed: {error:#}");
-                                        self.app.push_log(notice.clone());
-                                        self.app.notice = Some(notice);
-                                    }
-                                }
-                            }
-                            Effect::PickCommit(picked) => self.apply_commit_pick(picked),
-                            Effect::ScopeBack => self.scope_back(),
                         }
                     }
                     Event::Mouse(mouse) => {
@@ -520,6 +456,89 @@ where
         }
 
         Ok(())
+    }
+
+    /// Carry out a single keypress [`Effect`]: clipboard/editor side effects,
+    /// store writes, overlay management, and scope changes all happen here. The
+    /// returned [`EffectOutcome`] hands the loop only the control signals it
+    /// needs (quit / refresh), keeping `run` a pure scheduler. This is the seam
+    /// a later worker-thread rebuild (D10) hooks into.
+    fn apply_effect(&mut self, effect: Effect) -> Result<EffectOutcome> {
+        match effect {
+            Effect::None => {}
+            Effect::Quit => {
+                self.save_session();
+                return Ok(EffectOutcome::Quit);
+            }
+            Effect::Refresh => return Ok(EffectOutcome::Refresh),
+            Effect::ReviewToggled(file_index, reviewed) => {
+                self.review_store.set_reviewed(
+                    &self.files[file_index].review_key,
+                    self.files[file_index].descriptor.identity_path(),
+                    reviewed,
+                );
+                self.review_store.persist()?;
+                let flags = self.review_store.changed_since_review_flags(&self.files);
+                self.app.set_changed_since_review(flags);
+            }
+            Effect::OpenEditor(path, line) => {
+                let notice = open_in_editor(self.repo_root, &path, line);
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+            }
+            Effect::CopyPath(path) => {
+                let notice = copy_to_clipboard(&path);
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+            }
+            Effect::CopyDiff(label, text) => {
+                // copy_to_clipboard echoes the copied text in its notice (fine
+                // for a path); a multi-line diff would be unreadable, so report
+                // by label + line count.
+                let lines = text.lines().count();
+                let _ = copy_to_clipboard(&text);
+                let notice = format!("copied {label} ({lines} lines)");
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+            }
+            Effect::AddNote(path, line, text) => {
+                self.note_store.add(&path, line, &text);
+                self.note_store.persist()?;
+                let notice = format!("note added at {path}:{line}");
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+            }
+            Effect::ExportNotes => {
+                let notice = if self.note_store.is_empty() {
+                    "no notes to export".to_string()
+                } else {
+                    let copied = copy_to_clipboard(&self.note_store.export_text());
+                    format!("exported {} note(s): {}", self.note_store.count(), copied)
+                };
+                self.app.push_log(notice.clone());
+                self.app.notice = Some(notice);
+            }
+            Effect::BrowseCommits => {
+                match build_commit_overlay_items(
+                    self.repo_root,
+                    &self.original_comparison,
+                    self.commit_scoped,
+                ) {
+                    Ok(items) if !items.is_empty() => self.app.open_commit_overlay(items),
+                    Ok(_) => {
+                        self.app.notice = Some("no commits in comparison range".to_string());
+                    }
+                    Err(error) => {
+                        let notice = format!("commit list failed: {error:#}");
+                        self.app.push_log(notice.clone());
+                        self.app.notice = Some(notice);
+                    }
+                }
+            }
+            Effect::PickCommit(picked) => self.apply_commit_pick(picked),
+            Effect::ScopeBack => self.scope_back(),
+        }
+        Ok(EffectOutcome::Continue)
     }
 
     /// Resolve and apply a commit-overlay pick, narrowing the scope to a single
