@@ -163,8 +163,14 @@ impl Default for KeyBindings {
         let mut bindings_by_action = HashMap::new();
 
         bindings_by_action.insert(Action::Quit, parse_default_bindings(&["q", "Q"]));
-        bindings_by_action.insert(Action::PreviousFile, parse_default_bindings(&["h", "left"]));
-        bindings_by_action.insert(Action::NextFile, parse_default_bindings(&["l", "right"]));
+        bindings_by_action.insert(
+            Action::PreviousFile,
+            parse_default_bindings(&["h", "left", "backtab"]),
+        );
+        bindings_by_action.insert(
+            Action::NextFile,
+            parse_default_bindings(&["l", "right", "tab"]),
+        );
         bindings_by_action.insert(Action::ScrollUp, parse_default_bindings(&["k", "up"]));
         bindings_by_action.insert(Action::ScrollDown, parse_default_bindings(&["j", "down"]));
         bindings_by_action.insert(
@@ -180,8 +186,8 @@ impl Default for KeyBindings {
         bindings_by_action.insert(Action::Search, parse_default_bindings(&["/"]));
         bindings_by_action.insert(Action::NextMatch, parse_default_bindings(&["n"]));
         bindings_by_action.insert(Action::PreviousMatch, parse_default_bindings(&["N"]));
-        bindings_by_action.insert(Action::NextHunk, parse_default_bindings(&["}"]));
-        bindings_by_action.insert(Action::PreviousHunk, parse_default_bindings(&["{"]));
+        bindings_by_action.insert(Action::NextHunk, parse_default_bindings(&["]", "}"]));
+        bindings_by_action.insert(Action::PreviousHunk, parse_default_bindings(&["[", "{"]));
         bindings_by_action.insert(Action::ToggleReviewed, parse_default_bindings(&["r"]));
         bindings_by_action.insert(Action::Refresh, parse_default_bindings(&["R"]));
         bindings_by_action.insert(Action::ToggleView, parse_default_bindings(&["s"]));
@@ -189,7 +195,7 @@ impl Default for KeyBindings {
         bindings_by_action.insert(Action::ToggleFolds, parse_default_bindings(&["z"]));
         bindings_by_action.insert(Action::OpenEditor, parse_default_bindings(&["o"]));
         bindings_by_action.insert(Action::CopyPath, parse_default_bindings(&["y"]));
-        bindings_by_action.insert(Action::GotoFile, parse_default_bindings(&["t"]));
+        bindings_by_action.insert(Action::GotoFile, parse_default_bindings(&["f", "t"]));
         bindings_by_action.insert(Action::Help, parse_default_bindings(&["?"]));
         bindings_by_action.insert(Action::ExpandFold, parse_default_bindings(&["enter"]));
         bindings_by_action.insert(Action::TreeNarrower, parse_default_bindings(&["<"]));
@@ -458,6 +464,8 @@ fn parse_key_binding(value: &str) -> Result<KeyBinding> {
         "enter" | "return" => KeyCode::Enter,
         "esc" | "escape" => KeyCode::Esc,
         "backspace" => KeyCode::Backspace,
+        "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
         _ => {
             let mut chars = key.chars();
             let Some(ch) = chars.next() else {
@@ -476,6 +484,11 @@ fn parse_key_binding(value: &str) -> Result<KeyBinding> {
     };
 
     if matches!(code, KeyCode::Char(ch) if ch.is_ascii_uppercase()) {
+        modifiers.insert(KeyModifiers::SHIFT);
+    }
+    // crossterm reports shift+tab as BackTab carrying SHIFT, so the binding
+    // must too in order to match the incoming event.
+    if matches!(code, KeyCode::BackTab) {
         modifiers.insert(KeyModifiers::SHIFT);
     }
 

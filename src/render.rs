@@ -101,10 +101,48 @@ impl Default for SplitPercent {
     }
 }
 
-const COLOR_BG_DELETED: Color = Color::Rgb(48, 24, 24);
-const COLOR_BG_ADDED: Color = Color::Rgb(22, 34, 24);
-const COLOR_BG_DELETED_FOCUSED: Color = Color::Rgb(72, 32, 32);
-const COLOR_BG_ADDED_FOCUSED: Color = Color::Rgb(32, 52, 32);
+/// scry's brand accent (teal): header brandmark + rule, watch indicator,
+/// footer keys. Distinct from the muted blue-grey chrome.
+const COLOR_ACCENT: Color = Color::Rgb(78, 201, 176);
+
+/// Add/delete background tints, resolved once per run for the active theme so
+/// they read correctly on both light and dark terminals (the old constants
+/// were dark-only). Luminance is balanced so + and - read equally bright.
+#[derive(Clone, Copy)]
+struct DiffPalette {
+    del_bg: Color,
+    add_bg: Color,
+    del_bg_focused: Color,
+    add_bg_focused: Color,
+    del_emphasis: Color,
+    add_emphasis: Color,
+}
+
+const DIFF_PALETTE_DARK: DiffPalette = DiffPalette {
+    del_bg: Color::Rgb(58, 33, 38),
+    add_bg: Color::Rgb(30, 48, 36),
+    del_bg_focused: Color::Rgb(84, 42, 48),
+    add_bg_focused: Color::Rgb(42, 68, 50),
+    del_emphasis: Color::Rgb(122, 58, 64),
+    add_emphasis: Color::Rgb(54, 98, 64),
+};
+
+const DIFF_PALETTE_LIGHT: DiffPalette = DiffPalette {
+    del_bg: Color::Rgb(255, 224, 224),
+    add_bg: Color::Rgb(216, 244, 222),
+    del_bg_focused: Color::Rgb(255, 203, 203),
+    add_bg_focused: Color::Rgb(196, 236, 204),
+    del_emphasis: Color::Rgb(250, 176, 176),
+    add_emphasis: Color::Rgb(168, 220, 176),
+};
+
+static DIFF_PALETTE: LazyLock<DiffPalette> = LazyLock::new(|| {
+    if should_prefer_dark_theme() {
+        DIFF_PALETTE_DARK
+    } else {
+        DIFF_PALETTE_LIGHT
+    }
+});
 const DARK_THEME_CANDIDATES: &[&str] = &[
     "base16-ocean.dark",
     "base16-eighties.dark",
@@ -509,8 +547,6 @@ fn highlighted_window_spans(
     )]
 }
 
-const COLOR_BG_DELETED_EMPHASIS: Color = Color::Rgb(110, 42, 42);
-const COLOR_BG_ADDED_EMPHASIS: Color = Color::Rgb(44, 88, 44);
 const COLOR_GUTTER: Color = Color::Rgb(108, 114, 130);
 const COLOR_SEARCH_MATCH_BG: Color = Color::Rgb(190, 170, 70);
 const COLOR_SEARCH_MATCH_FG: Color = Color::Rgb(20, 20, 20);
@@ -637,11 +673,12 @@ fn horizontal_rule(columns: usize) -> Line<'static> {
 
 /// Background tint for a line given its change kind and whether it is focused.
 fn tint_for(kind: LineHighlightKind, focused: bool) -> Option<Color> {
+    let palette = &*DIFF_PALETTE;
     match (kind, focused) {
-        (LineHighlightKind::Deleted, true) => Some(COLOR_BG_DELETED_FOCUSED),
-        (LineHighlightKind::Deleted, false) => Some(COLOR_BG_DELETED),
-        (LineHighlightKind::Added, true) => Some(COLOR_BG_ADDED_FOCUSED),
-        (LineHighlightKind::Added, false) => Some(COLOR_BG_ADDED),
+        (LineHighlightKind::Deleted, true) => Some(palette.del_bg_focused),
+        (LineHighlightKind::Deleted, false) => Some(palette.del_bg),
+        (LineHighlightKind::Added, true) => Some(palette.add_bg_focused),
+        (LineHighlightKind::Added, false) => Some(palette.add_bg),
         (LineHighlightKind::None, _) => None,
     }
 }
@@ -706,8 +743,8 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
     );
     if let Some(ranges) = emphasis {
         let emphasis_bg = match line_highlight_kind {
-            LineHighlightKind::Deleted => Some(COLOR_BG_DELETED_EMPHASIS),
-            LineHighlightKind::Added => Some(COLOR_BG_ADDED_EMPHASIS),
+            LineHighlightKind::Deleted => Some(DIFF_PALETTE.del_emphasis),
+            LineHighlightKind::Added => Some(DIFF_PALETTE.add_emphasis),
             LineHighlightKind::None => None,
         };
         if let Some(bg) = emphasis_bg {
@@ -1040,11 +1077,11 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
         UnifiedRowKind::Deleted => row
             .left_index
             .and_then(|index| file.left_line_emphasis.get(&index))
-            .map(|ranges| (ranges, COLOR_BG_DELETED_EMPHASIS)),
+            .map(|ranges| (ranges, DIFF_PALETTE.del_emphasis)),
         UnifiedRowKind::Added => row
             .right_index
             .and_then(|index| file.right_line_emphasis.get(&index))
-            .map(|ranges| (ranges, COLOR_BG_ADDED_EMPHASIS)),
+            .map(|ranges| (ranges, DIFF_PALETTE.add_emphasis)),
         UnifiedRowKind::Context | UnifiedRowKind::Changed => None,
     });
     if let Some((ranges, bg)) = emphasis {
@@ -1493,13 +1530,22 @@ fn render_body_rows(
 
 /// The two-line header: the file path plus per-file meta (status, review state,
 /// hunk counter), then the comparison-context summary line.
+/// Split a display path into (directory-with-trailing-slash, filename) so the
+/// directory can be dimmed and the filename emphasized.
+fn split_dir_name(path: &str) -> (String, String) {
+    match path.rfind('/') {
+        Some(index) => (path[..=index].to_string(), path[index + 1..].to_string()),
+        None => (String::new(), path.to_string()),
+    }
+}
+
 fn render_header(
     app: &AppState,
     files: &[DiffFileView],
     ctx: &RenderCtx<'_>,
     frame: &FrameLayoutCtx<'_>,
 ) -> Vec<Line<'static>> {
-    let layout = frame.layout;
+    let columns = frame.layout.columns;
     let display_rows = frame.display_rows;
     let clamped_scroll_offset = frame.clamped_scroll_offset;
     let current_file = frame.current_file;
@@ -1512,26 +1558,17 @@ fn render_header(
     let current_file_reviewed = app.is_current_file_reviewed();
     let changed_since_review = app.changed_since_review_flags();
 
-    let mut lines = Vec::new();
-    let side_summary = if comparison.includes_uncommitted {
-        format!(
-            "left: {} ({})  right: working tree ({} + local changes)",
-            comparison.base_ref,
-            short_commit(&comparison.base_commit),
-            comparison.head_ref
-        )
-    } else {
-        format!(
-            "left: {} ({})  right: {} ({})",
-            comparison.base_ref,
-            short_commit(&comparison.base_commit),
-            comparison.head_ref,
-            short_commit(&comparison.head_commit)
-        )
-    };
+    let accent = Style::default().fg(COLOR_ACCENT);
+    let dim = dir_style();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+
+    // ---- Line 1: ◉ brand + path .......... status cluster ----
+    let brand = "\u{25c9} "; // ◉
+    let raw_status = current_file.descriptor.raw_status.clone();
+    let status_char = raw_status.chars().next().unwrap_or('?');
 
     let hunk_starts = build_hunk_start_lines(current_file, view_mode);
-    let hunk_meta = if hunk_starts.is_empty() {
+    let hunk_label = if hunk_starts.is_empty() {
         String::new()
     } else {
         let anchor = raw_line_at(display_rows, clamped_scroll_offset);
@@ -1539,52 +1576,70 @@ fn render_header(
             .partition_point(|start| *start <= anchor + 3)
             .max(1);
         format!(
-            " hunk {}/{}",
+            "  \u{25b8}{}/{}", // ▸
             current_hunk.min(hunk_starts.len()),
             hunk_starts.len()
         )
     };
-    let review_label = if current_file_reviewed {
-        "reviewed"
+    let (reviewed_glyph, reviewed_color) = if current_file_reviewed {
+        ("\u{25cf}", COLOR_TREE_REVIEWED) // ●
     } else if changed_since_review
         .get(file_index)
         .copied()
         .unwrap_or(false)
     {
-        "changed since review"
+        ("\u{25c6}", COLOR_STATUS_MODIFIED) // ◆
     } else {
-        "unreviewed"
+        ("\u{25cb}", COLOR_TREE_DIRECTORY) // ○
     };
-    let file_meta = format!(
-        "  file {}/{} [{}] [{}]{}",
-        file_index + 1,
-        files.len(),
-        current_file.descriptor.raw_status,
-        review_label,
-        hunk_meta,
-    );
-    // On a very narrow frame the meta alone can exceed the width; clamp it so
-    // the header line never overflows (the path is dropped first).
-    let file_meta = if display_width(&file_meta) > layout.columns {
-        fit_line(&file_meta, layout.columns)
-    } else {
-        file_meta
-    };
-    let path_width = layout.columns.saturating_sub(display_width(&file_meta));
-    let path_text = truncate_keep_tail(&current_file.descriptor.display_path, path_width);
-    let path_pad = layout
-        .columns
-        .saturating_sub(display_width(&path_text) + display_width(&file_meta));
-    lines.push(Line::from(vec![
+    let counter = format!("  {}/{}", file_index + 1, files.len());
+
+    let cluster = vec![
         Span::styled(
-            path_text,
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::UNDERLINED),
+            format!(" {raw_status}"),
+            Style::default().fg(status_color(status_char)),
         ),
-        Span::raw(file_meta),
-        Span::raw(" ".repeat(path_pad)),
-    ]));
+        Span::raw(" "),
+        Span::styled(
+            reviewed_glyph.to_string(),
+            Style::default().fg(reviewed_color),
+        ),
+        Span::styled(counter.clone(), dim),
+        Span::styled(hunk_label.clone(), dim),
+    ];
+    let cluster_width = display_width(&format!(
+        " {raw_status} {reviewed_glyph}{counter}{hunk_label}"
+    ));
+    let brand_width = display_width(brand);
+
+    let first: Vec<Span<'static>> = if brand_width + cluster_width >= columns {
+        // Degenerate narrow frame: clamp brand + path, drop the cluster.
+        vec![Span::styled(
+            fit_line(
+                &format!("{brand}{}", current_file.descriptor.display_path),
+                columns,
+            ),
+            accent,
+        )]
+    } else {
+        let avail = columns - brand_width - cluster_width;
+        let path_text = truncate_keep_tail(&current_file.descriptor.display_path, avail);
+        let pad = columns - brand_width - display_width(&path_text) - cluster_width;
+        let (dir_part, name_part) = split_dir_name(&path_text);
+        let mut spans = vec![Span::styled(
+            brand.to_string(),
+            accent.add_modifier(Modifier::BOLD),
+        )];
+        if !dir_part.is_empty() {
+            spans.push(Span::styled(dir_part, dim));
+        }
+        spans.push(Span::styled(name_part, bold));
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.extend(cluster);
+        spans
+    };
+
+    // ---- Line 2: comparison context ----
     let total_added: usize = files
         .iter()
         .map(|file| file.right_added_line_indexes.len())
@@ -1593,30 +1648,71 @@ fn render_header(
         .iter()
         .map(|file| file.left_deleted_line_indexes.len())
         .sum();
-    // Drop the verbose left/right summary first when the pane is narrow —
-    // truncation should shed the least important segment, not slice whatever
-    // lands last.
-    let core_meta = format!(
-        "{}{}  +{} -{}  reviewed {}/{}{}",
-        comparison.summary,
-        if commit_scoped { " [commit scope]" } else { "" },
-        total_added,
-        total_deleted,
-        reviewed_count,
-        files.len(),
-        if watching { "  [watching]" } else { "" },
-    );
-    let with_sides = format!("{core_meta}  {side_summary}");
-    let header_meta = if display_width(&with_sides) <= layout.columns {
-        with_sides
+    let scope = if commit_scoped {
+        "  [commit scope]"
     } else {
-        core_meta
+        ""
     };
-    lines.push(Line::styled(
-        fit_line(&header_meta, layout.columns),
-        dir_style(),
-    ));
-    lines
+    let watch = if watching { "  \u{25c9} watching" } else { "" };
+    let reviewed_seg = format!("  reviewed {reviewed_count}/{}", files.len());
+    let side_summary = if comparison.includes_uncommitted {
+        format!(
+            "   {} ({}) \u{2192} working tree",
+            comparison.base_ref,
+            short_commit(&comparison.base_commit),
+        )
+    } else {
+        format!(
+            "   {} ({}) \u{2192} {} ({})",
+            comparison.base_ref,
+            short_commit(&comparison.base_commit),
+            comparison.head_ref,
+            short_commit(&comparison.head_commit),
+        )
+    };
+    let core_plain = format!(
+        "{}{}  +{total_added} -{total_deleted}{reviewed_seg}{watch}",
+        comparison.summary, scope
+    );
+
+    let second: Vec<Span<'static>> = if display_width(&core_plain) >= columns {
+        vec![Span::styled(fit_line(&core_plain, columns), dim)]
+    } else {
+        let reviewed_all = reviewed_count == files.len() && !files.is_empty();
+        let mut spans = vec![
+            Span::styled(format!("{}{scope}", comparison.summary), accent),
+            Span::styled(
+                format!("  +{total_added}"),
+                Style::default().fg(COLOR_STATUS_ADDED),
+            ),
+            Span::styled(
+                format!(" -{total_deleted}"),
+                Style::default().fg(COLOR_STATUS_DELETED),
+            ),
+            Span::styled(
+                reviewed_seg,
+                if reviewed_all {
+                    Style::default().fg(COLOR_TREE_REVIEWED)
+                } else {
+                    dim
+                },
+            ),
+        ];
+        if !watch.is_empty() {
+            spans.push(Span::styled(watch.to_string(), accent));
+        }
+        let mut used = display_width(&core_plain);
+        if used + display_width(&side_summary) <= columns {
+            spans.push(Span::styled(side_summary.clone(), dim));
+            used += display_width(&side_summary);
+        }
+        if used < columns {
+            spans.push(Span::raw(" ".repeat(columns - used)));
+        }
+        spans
+    };
+
+    vec![Line::from(first), Line::from(second)]
 }
 
 /// The footer: an optional log panel, a horizontal rule, the key legend, and
