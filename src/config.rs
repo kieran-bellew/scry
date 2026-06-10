@@ -10,6 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::Deserialize;
+use serde::de::{self, Deserializer};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Action {
@@ -392,6 +394,10 @@ impl KeyBinding {
 
 /// `[ui]` section of config.toml — persistent defaults that CLI flags
 /// override. All optional so the file only states what it changes.
+///
+/// This is the domain shape consumed by the rest of the app. The TOML file is
+/// deserialized into [`RawUiConfig`] (which knows the on-disk key names and the
+/// `view` string vocabulary) and then converted here.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UiConfig {
     pub(crate) unified: Option<bool>,
@@ -402,35 +408,106 @@ pub(crate) struct UiConfig {
     pub(crate) watch: Option<bool>,
 }
 
-fn parse_bool(value: &str) -> Result<bool> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => bail!("expected true or false, got {value}"),
+/// The `view` setting's on-disk vocabulary. `unified` and `side-by-side` map to
+/// the boolean `UiConfig::unified` the app actually consumes.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ViewSetting {
+    Unified,
+    SideBySide,
+}
+
+/// Accept either a native TOML bool (`tree = true`) or a quoted string
+/// (`tree = "true"`). The string form predates the toml+serde migration and is
+/// kept for backwards compatibility with existing config files.
+fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrString {
+        Bool(bool),
+        String(String),
+    }
+
+    match Option::<BoolOrString>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(BoolOrString::Bool(value)) => Ok(Some(value)),
+        Some(BoolOrString::String(value)) => match value.as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            other => Err(de::Error::custom(format!(
+                "expected true or false, got {other}"
+            ))),
+        },
     }
 }
 
-fn apply_ui_setting(ui: &mut UiConfig, name: &str, value: &str) -> Result<()> {
-    // Values may be naturally quoted (TOML-style). Strip surrounding quotes
-    // uniformly so booleans/numbers accept `"true"` / `"24"` the same way the
-    // string-valued `view` setting does.
-    let value = value.trim_matches('"');
-    match name {
-        "view" => match value {
-            "unified" => ui.unified = Some(true),
-            "side-by-side" => ui.unified = Some(false),
-            other => bail!("unknown view {other} (expected unified or side-by-side)"),
-        },
-        "tree" => ui.tree = Some(parse_bool(value)?),
-        "tree_width" => ui.tree_width = Some(value.parse().context("tree_width must be a number")?),
-        "split_percent" => {
-            ui.split_percent = Some(value.parse().context("split_percent must be a number")?)
-        }
-        "fold" => ui.fold = Some(parse_bool(value)?),
-        "watch" => ui.watch = Some(parse_bool(value)?),
-        other => bail!("unknown ui setting {other}"),
+/// Accept either a native TOML integer (`tree_width = 24`) or a quoted string
+/// (`tree_width = "24"`). String form kept for backwards compatibility.
+fn deserialize_lenient_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum UsizeOrString {
+        Usize(usize),
+        String(String),
     }
-    Ok(())
+
+    match Option::<UsizeOrString>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(UsizeOrString::Usize(value)) => Ok(Some(value)),
+        Some(UsizeOrString::String(value)) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| de::Error::custom(format!("expected a number, got {value}"))),
+    }
+}
+
+/// Serde view of the `[ui]` section. `deny_unknown_fields` turns a misspelled
+/// key (`treee = true`) into a hard error instead of a silent no-op.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUiConfig {
+    #[serde(default)]
+    view: Option<ViewSetting>,
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
+    tree: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_lenient_usize")]
+    tree_width: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_lenient_usize")]
+    split_percent: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
+    fold: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
+    watch: Option<bool>,
+}
+
+impl From<RawUiConfig> for UiConfig {
+    fn from(raw: RawUiConfig) -> Self {
+        UiConfig {
+            unified: raw.view.map(|view| matches!(view, ViewSetting::Unified)),
+            tree: raw.tree,
+            tree_width: raw.tree_width,
+            split_percent: raw.split_percent,
+            fold: raw.fold,
+            watch: raw.watch,
+        }
+    }
+}
+
+/// Top-level serde view of `config.toml`. `deny_unknown_fields` rejects a
+/// misspelled or unsupported `[section]` instead of silently ignoring it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default)]
+    ui: RawUiConfig,
+    #[serde(default)]
+    keybindings: HashMap<String, RawBinding>,
 }
 
 #[derive(Clone, Debug)]
@@ -504,82 +581,52 @@ fn default_config_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/scry/config.toml"))
 }
 
+/// Parse the whole config file with toml + serde, then fold the result into
+/// `keybindings`/`ui`. The file/section structure (and unknown-key rejection)
+/// is handled by serde via [`RawConfig`]; the key-binding string grammar stays
+/// hand-rolled in [`parse_key_binding`].
 fn apply_config(keybindings: &mut KeyBindings, ui: &mut UiConfig, contents: &str) -> Result<()> {
-    #[derive(PartialEq)]
-    enum Section {
-        None,
-        Keybindings,
-        Ui,
-    }
-    let mut section = Section::None;
+    let raw: RawConfig = toml::from_str(contents).context("invalid config")?;
 
-    for (line_index, raw_line) in contents.lines().enumerate() {
-        let line_number = line_index + 1;
-        let line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
+    *ui = UiConfig::from(raw.ui);
 
-        if line.starts_with('[') && line.ends_with(']') {
-            section = match line {
-                "[keybindings]" => Section::Keybindings,
-                "[ui]" => Section::Ui,
-                _ => Section::None,
-            };
-            continue;
-        }
-
-        if section == Section::None {
-            continue;
-        }
-
-        let Some((raw_name, raw_value)) = line.split_once('=') else {
-            bail!("line {line_number}: expected key = value");
-        };
-        let name = raw_name.trim();
-        let value = raw_value.trim();
-
-        match section {
-            Section::Keybindings => {
-                let action = parse_action(name)
-                    .with_context(|| format!("line {line_number}: unknown keybinding action"))?;
-                let binding = parse_quoted_binding(value)
-                    .with_context(|| format!("line {line_number}: invalid binding value"))?;
-                keybindings.set_action_binding(action, binding);
-            }
-            Section::Ui => {
-                apply_ui_setting(ui, name, value)
-                    .with_context(|| format!("line {line_number}: invalid ui setting"))?;
-            }
-            Section::None => unreachable!(),
-        }
+    for (name, binding) in &raw.keybindings {
+        let action =
+            parse_action(name).with_context(|| format!("unknown keybinding action: {name}"))?;
+        let bindings = binding
+            .parse_bindings()
+            .with_context(|| format!("invalid binding for {name}"))?;
+        keybindings.set_action_bindings(action, bindings);
     }
 
     Ok(())
 }
 
 impl KeyBindings {
-    fn set_action_binding(&mut self, action: Action, binding: KeyBinding) {
+    /// Replace `action`'s bindings with `bindings`, stealing any of those keys
+    /// away from other actions first so the last binding for a key wins.
+    fn set_action_bindings(&mut self, action: Action, bindings: Vec<KeyBinding>) {
         for (existing_action, existing_bindings) in &mut self.bindings_by_action {
             if *existing_action != action {
-                existing_bindings.retain(|existing_binding| existing_binding != &binding);
+                existing_bindings.retain(|existing_binding| !bindings.contains(existing_binding));
             }
         }
 
-        self.bindings_by_action.insert(action, vec![binding]);
+        self.bindings_by_action.insert(action, bindings);
     }
 }
 
-fn strip_comment(line: &str) -> &str {
-    let mut in_string = false;
-    for (index, ch) in line.char_indices() {
-        match ch {
-            '"' => in_string = !in_string,
-            '#' if !in_string => return &line[..index],
-            _ => {}
-        }
+/// A `[keybindings]` value as it appears on disk: a single key string
+/// (`next_file = "l"`). The key-string grammar itself is still parsed by
+/// [`parse_key_binding`]. B3 extends this to also accept an array of keys.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct RawBinding(String);
+
+impl RawBinding {
+    fn parse_bindings(&self) -> Result<Vec<KeyBinding>> {
+        Ok(vec![parse_key_binding(&self.0)?])
     }
-    line
 }
 
 fn parse_action(name: &str) -> Result<Action> {
@@ -588,14 +635,6 @@ fn parse_action(name: &str) -> Result<Action> {
         .find(|meta| meta.name == name)
         .map(|meta| meta.action)
         .ok_or_else(|| anyhow::anyhow!("{name}"))
-}
-
-fn parse_quoted_binding(value: &str) -> Result<KeyBinding> {
-    if value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
-        bail!("binding must be a quoted string");
-    }
-
-    parse_key_binding(&value[1..value.len() - 1])
 }
 
 fn parse_default_bindings(values: &[&str]) -> Vec<KeyBinding> {
@@ -881,12 +920,92 @@ mod tests {
     }
 
     #[test]
-    fn strip_comment_ignores_hash_inside_quoted_value() {
-        assert_eq!(strip_comment("key = value # comment"), "key = value ");
-        // A '#' inside a quoted string is part of the value, not a comment.
-        assert_eq!(strip_comment(r#"key = "a#b""#), r#"key = "a#b""#);
-        assert_eq!(strip_comment(r#"key = "a#b" # c"#), r#"key = "a#b" "#);
-        assert_eq!(strip_comment("# whole line"), "");
-        assert_eq!(strip_comment("no comment here"), "no comment here");
+    fn toml_comments_are_ignored() {
+        let mut bindings = KeyBindings::default();
+        let mut ui = UiConfig::default();
+        apply_config(
+            &mut bindings,
+            &mut ui,
+            r#"
+            # whole-line comment
+            [ui]
+            tree = true # trailing comment
+            [keybindings]
+            page_down = "J" # rebind page down
+            "#,
+        )
+        .expect("comments should be ignored");
+
+        assert_eq!(ui.tree, Some(true));
+        assert_eq!(
+            bindings.action_for_key(key(KeyCode::Char('J'), KeyModifiers::SHIFT)),
+            Some(Action::PageDown)
+        );
+    }
+
+    #[test]
+    fn unknown_section_is_rejected() {
+        // deny_unknown_fields: a misspelled/unsupported [section] now errors
+        // instead of being silently ignored.
+        let error = apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            r#"
+            [keybinding]
+            page_down = "J"
+            "#,
+        )
+        .expect_err("unknown section should be rejected");
+
+        assert!(
+            error.to_string().contains("invalid config"),
+            "error should mention the config: {error}"
+        );
+    }
+
+    #[test]
+    fn unknown_ui_key_is_rejected() {
+        // A misspelled key inside a known section is also rejected.
+        apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            r#"
+            [ui]
+            treee = true
+            "#,
+        )
+        .expect_err("unknown ui key should be rejected");
+    }
+
+    #[test]
+    fn unbalanced_quote_is_rejected() {
+        // toml's lexer rejects the unterminated string instead of accepting it.
+        apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            r#"
+            [keybindings]
+            page_down = "J
+            "#,
+        )
+        .expect_err("unbalanced quote should be rejected");
+    }
+
+    #[test]
+    fn unknown_keybinding_action_is_rejected() {
+        let error = apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            r#"
+            [keybindings]
+            nonexistent_action = "J"
+            "#,
+        )
+        .expect_err("unknown action should be rejected");
+
+        assert!(
+            error.to_string().contains("unknown keybinding action"),
+            "error should name the bad action: {error}"
+        );
     }
 }
