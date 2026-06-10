@@ -615,9 +615,16 @@ impl AppState {
         if items.is_empty() {
             return;
         }
+        // Start on the first real commit, skipping the leading "working tree" /
+        // restore row (which can't anchor a range) — so Space marks a range
+        // immediately on open instead of no-opping on the un-anchorable row.
+        let selected = items
+            .iter()
+            .position(|item| matches!(item, CommitListItem::Commit(_)))
+            .unwrap_or(0);
         self.modal = Modal::Commits(CommitOverlayState {
             items,
-            selected: 0,
+            selected,
             anchor: None,
         });
     }
@@ -3136,6 +3143,19 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn commit_overlay_opens_on_first_commit_skipping_restore_row() {
+        let mut app = AppState::new(1, vec![false], ViewMode::SideBySide);
+        let mut items = vec![super::CommitListItem::Original {
+            label: "working tree".to_string(),
+        }];
+        items.extend(commit_items(3));
+        app.open_commit_overlay(items);
+        // Selection starts on the first real commit (index 1, past the restore
+        // row), so Space marks a range immediately on first load.
+        assert_eq!(app.commit_overlay_view().unwrap().1, 1);
     }
 
     #[test]
