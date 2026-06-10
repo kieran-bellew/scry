@@ -26,7 +26,7 @@ assignees: []
 
 ## Environment
 
-- `deff` version (`deff --version`):
+- `scry` version (`scry --version`):
 - OS:
 - Terminal:
 - Git version (`git --version`):

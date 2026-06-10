@@ -177,4 +177,4 @@ cli ──▶ git ───────▶ diff ──────▶ model ─�
   `.git/scry/`, keyed by comparison scope where it should not leak across ranges.
 
 See `CONTRIBUTING.md` for local setup, commit conventions, and the
-auto-release/versioning rules.
+release/versioning rules.

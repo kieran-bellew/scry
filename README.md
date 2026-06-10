@@ -79,7 +79,11 @@ header shows the commit summary plus `[commit scope]` so you always know the
 view is narrowed. Reviewed marks and notes are kept per scope, so reviewing a
 branch commit-by-commit does not disturb the full-range review state. The
 overlay's synthetic "working tree" / "full range" entry restores the original
-comparison. While scoped to a historical commit, watch-mode refreshes are
+comparison, and `backspace` / `-` steps back to the previously selected scope
+(browser-back through your overlay picks). When the comparison range itself is
+empty (e.g. `--only-uncommitted` with a clean tree), the COMMITS overlay falls
+back to listing recent commits from `HEAD` so there is always something to
+review. While scoped to a historical commit, watch-mode refreshes are
 suspended (manual `R` still works); Esc or `b` closes the overlay without
 changing anything.
 
@@ -99,12 +103,17 @@ changing anything.
 - `o` opens the current file in your editor at the visible line (GUI editors: cursor/code/zed/subl get a line jump; set `SCRY_EDITOR` to override `$EDITOR`)
 - `y` copies the current file path to the clipboard (OSC 52, works over SSH)
 - Tree directory headers collapse/expand on click (▸/▾ markers)
-- `t` fuzzy go-to-file: type to filter the tree (fzf-style subsequence match), Enter jumps to the first hit, Esc cancels
-- `b` commit browsing: pick any commit of the range to review it in isolation (`parent..commit`), then jump back to the full comparison
-- `?` help overlay with the full keymap; the footer shows only the core keys
+- `f` fuzzy go-to-file (`t` still works as an alias): type to filter the tree (fzf-style subsequence match), Enter jumps to the first hit, Esc cancels
+- `b` commit browsing: pick any commit of the range to review it in isolation (`parent..commit`); when the range is empty the overlay lists recent commits from `HEAD` instead
+- `backspace` / `-` step back to the previously selected commit scope (browser-back through `b`-overlay picks)
+- `]` / `[` jump to the next/previous hunk (`}` / `{` kept as aliases)
+- `Tab` / `Shift-Tab` cycle to the next/previous file, alongside `h`/`l` and the arrow keys
+- `?` help overlay with the full keymap — it scrolls when taller than the viewport (`j`/`k`, PageUp/PageDown, with a `↑/↓ scroll` indicator); any other key dismisses it; the footer shows only the core keys
 - `r` advances to the next unreviewed file, so a review pass is a single-key loop
 - Fold markers show their hidden line range; click one (or press Enter) to expand just that fold
-- Header shows a hunk counter (`hunk 2/5`); reviewed files dim out in the tree
+- Header shows a ◉ brandmark, dimmed directory + bold filename, status glyph, reviewed dot (●/◆/○), file counter, and ▸hunk counter; a second line carries the comparison summary, green/red +/- totals, review progress, and a teal `◉ watching` tag in watch mode. Reviewed files dim out in the tree
+- With no changed files, the empty state shows a banner with the scry version plus a navigable recent-commit picker: `j`/`k` to move, Enter to review a commit, `backspace`/`-` to go back
+- The footer status line shows `scry vX.Y.Z` right-aligned
 - A reviewed file that changes afterwards is flagged: amber `Δ` in the tree, `[changed since review]` in the header
 - Panels are resizable: drag either divider, or `<`/`>` for the tree and `alt-left`/`alt-right` for the pane split
 - `L` toggles a small event log (refreshes, refresh failures, review marks, open/copy results)
@@ -202,8 +211,8 @@ Key binding config:
 - Default filesystem locations: `~/.config/scry/config.toml` or `$XDG_CONFIG_HOME/scry/config.toml`
 - `--config <path>` to load specific config file
 - `--no-config` to ignore config files
-- Supported actions: `quit`, `previous_file`, `next_file`, `scroll_up`, `scroll_down`, `page_up`, `page_down`, `top`, `bottom`, `search`, `next_match`, `previous_match`, `next_hunk`, `previous_hunk`, `toggle_reviewed`, `refresh`, `toggle_view`, `toggle_tree`, `toggle_folds`, `open_editor`, `copy_path`, `goto_file`, `help`, `expand_fold`, `tree_narrower`, `tree_wider`, `split_left`, `split_right`, `toggle_log`, `add_note`, `export_notes`, `browse_commits`
-- Key names: printable characters (`"j"`), arrows (`"left"`), paging keys (`"pageup"`), modifiers (`"ctrl-u"`, `"alt-j"`)
+- Supported actions: `quit`, `previous_file`, `next_file`, `scroll_up`, `scroll_down`, `page_up`, `page_down`, `top`, `bottom`, `search`, `next_match`, `previous_match`, `next_hunk`, `previous_hunk`, `toggle_reviewed`, `refresh`, `toggle_view`, `toggle_tree`, `toggle_folds`, `open_editor`, `copy_path`, `goto_file`, `help`, `expand_fold`, `tree_narrower`, `tree_wider`, `split_left`, `split_right`, `toggle_log`, `add_note`, `export_notes`, `browse_commits`, `scope_back`
+- Key names: printable characters (`"j"`, including a literal `"-"`), arrows (`"left"`), `"tab"` / `"backtab"`, paging keys (`"pageup"`), modifiers (`"ctrl-u"`, `"alt-j"`)
 - Entries under `[keybindings]` replace that action's defaults; omitted actions keep default bindings
 
 ```toml

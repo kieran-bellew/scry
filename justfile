@@ -1,4 +1,4 @@
-# deff dev tasks — run `just` (or `just --list`) to see them.
+# scry dev tasks — run `just` (or `just --list`) to see them.
 
 # List the available recipes.
 default:
@@ -23,10 +23,10 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
-# Build + install the release binary so the `deffw` alias picks it up.
+# Build + install the release binary so the `scryw` alias picks it up.
 install:
     cargo install --path . --force
 
-# Run deff from source against the current repo (pass extra args after `--`).
+# Run scry from source against the current repo (pass extra args after `--`).
 run *ARGS:
     cargo run -- {{ARGS}}

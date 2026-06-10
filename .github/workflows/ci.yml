@@ -13,6 +13,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  title-check:
+    name: PR title check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title prefix
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_TITLE" =~ ^(fix|chore|docs|feat): ]]; then
+            echo "PR title must start with one of: fix:, chore:, docs:, feat:"
+            echo "Current title: $PR_TITLE"
+            exit 1
+          fi
+
   check:
     name: fmt + clippy + test
     runs-on: ubuntu-latest
