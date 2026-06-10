@@ -985,6 +985,15 @@ where
                     self.app
                         .push_log(format!("refs moved — re-resolved: {}", fresh.summary));
                     self.current_comparison = fresh;
+                    // Keep the commit-browser baseline tracking HEAD. While
+                    // unscoped, `original` == `current`; if it doesn't follow a
+                    // re-resolve, the `b` overlay keeps listing the startup
+                    // HEAD's history (stale after any new commit). When the user
+                    // has drilled into a commit scope, leave `original` as the
+                    // pre-scope baseline that backspace/- returns to.
+                    if !self.commit_scoped {
+                        self.original_comparison = self.current_comparison.clone();
+                    }
                 }
                 // A re-resolve forces a re-anchor (the file set changed out from
                 // under us), matching the old refs-moved behavior.
