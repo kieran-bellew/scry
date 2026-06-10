@@ -411,6 +411,18 @@ impl AppState {
         &self.search.query
     }
 
+    /// Clear an applied search: reset the query, drop the cached matches, and
+    /// clear any search notice/indicator. Returns `true` if there was an active
+    /// search to clear (so callers can treat the keypress as consumed).
+    pub(crate) fn clear_search(&mut self) -> bool {
+        if self.search.query.is_empty() && self.search.matches.is_none() {
+            return false;
+        }
+        self.search = SearchState::default();
+        self.notice = None;
+        true
+    }
+
     pub(crate) fn toggle_file_tree(&mut self) {
         self.prefs.show_file_tree = !self.prefs.show_file_tree;
     }
@@ -1338,6 +1350,12 @@ pub(crate) fn handle_keypress(
 
     if let Some(effect) = app.handle_input_mode(key, files, rows) {
         return effect;
+    }
+
+    // Normal-mode Esc clears an applied search (query, matches, indicator).
+    // TODO(B1): expose as bindable clear_search action.
+    if matches!(key.code, KeyCode::Esc) && app.clear_search() {
+        return Effect::None;
     }
 
     if files.is_empty() {
