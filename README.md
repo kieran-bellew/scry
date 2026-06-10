@@ -129,13 +129,13 @@ changing anything.
 
 ## Examples
 
-Single-line change view:
+Side-by-side review with the file tree and folded unchanged regions:
 
-![Single-line change example](docs/example_01.png)
+![Side-by-side review with file tree and folds](docs/example_01.png)
 
-Multi-line change view:
+Commit-scoped review of a newly added file, with the event log open:
 
-![Multi-line change example](docs/example_02.png)
+![Commit-scoped review with the event log](docs/example_02.png)
 
 ## Usage
 
