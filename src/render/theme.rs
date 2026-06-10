@@ -364,18 +364,91 @@ impl UiTheme {
     }
 }
 
-/// The active UI theme, resolved once from the same dark/light decision that
-/// selects the syntax theme, the colorblind preference, and the color mode.
-static UI_THEME: LazyLock<UiTheme> = LazyLock::new(|| {
+/// The env-resolved base theme — the dark/light/colorblind constant the
+/// environment selects, *before* any config `[theme]` overrides or the
+/// `ColorMode` adjustment. Config `[theme]` overrides merge onto this in the
+/// [`UI_THEME`] resolver; absent a config it is adjusted directly so the
+/// env-only default keeps working unchanged.
+fn resolved_base_theme() -> UiTheme {
     let dark = super::should_prefer_dark_theme();
     let colorblind = prefer_colorblind_palette();
-    let base = match (dark, colorblind) {
+    match (dark, colorblind) {
         (true, false) => UiTheme::DARK,
         (false, false) => UiTheme::LIGHT,
         (true, true) => UiTheme::DARK_COLORBLIND,
         (false, true) => UiTheme::LIGHT_COLORBLIND,
-    };
-    base.adjusted()
+    }
+}
+
+/// A set of optional per-field color overrides for the resolved [`UiTheme`].
+///
+/// Every field is `Option`: a `Some` replaces that semantic color, a `None`
+/// falls through to the env-resolved dark/light default. The owning type and
+/// its `[theme]`-section parser live in [`crate::config`]; the resolver here
+/// merges them onto the env base. (Defined in `config.rs` because the private
+/// `render::theme` module is not reachable from the top-level `config` module,
+/// whereas `config` *is* reachable from here — so the override data flows
+/// `config` → `theme`.)
+pub(crate) use crate::config::UiThemeOverrides;
+
+impl UiTheme {
+    /// Return a copy of this theme with each `Some` override applied. Colors are
+    /// taken verbatim (raw truecolor); the caller is expected to run the result
+    /// through [`UiTheme::adjusted`] so the active `ColorMode` fallback applies.
+    fn with_overrides(self, overrides: &UiThemeOverrides) -> UiTheme {
+        UiTheme {
+            accent: overrides.accent.unwrap_or(self.accent),
+            chrome: overrides.chrome.unwrap_or(self.chrome),
+            selected_bg: overrides.selected_bg.unwrap_or(self.selected_bg),
+            reviewed: overrides.reviewed.unwrap_or(self.reviewed),
+            gutter: overrides.gutter.unwrap_or(self.gutter),
+            status: StatusColors {
+                added: overrides.status_added.unwrap_or(self.status.added),
+                deleted: overrides.status_deleted.unwrap_or(self.status.deleted),
+                renamed: overrides.status_renamed.unwrap_or(self.status.renamed),
+                modified: overrides.status_modified.unwrap_or(self.status.modified),
+            },
+            search: SearchColors {
+                match_bg: overrides.search_match_bg.unwrap_or(self.search.match_bg),
+                match_fg: overrides.search_match_fg.unwrap_or(self.search.match_fg),
+            },
+            diff: DiffColors {
+                del_bg: overrides.diff_del_bg.unwrap_or(self.diff.del_bg),
+                add_bg: overrides.diff_add_bg.unwrap_or(self.diff.add_bg),
+                del_bg_focused: overrides
+                    .diff_del_bg_focused
+                    .unwrap_or(self.diff.del_bg_focused),
+                add_bg_focused: overrides
+                    .diff_add_bg_focused
+                    .unwrap_or(self.diff.add_bg_focused),
+                del_emphasis: overrides
+                    .diff_del_emphasis
+                    .unwrap_or(self.diff.del_emphasis),
+                add_emphasis: overrides
+                    .diff_add_emphasis
+                    .unwrap_or(self.diff.add_emphasis),
+            },
+        }
+    }
+}
+
+/// The active UI theme, resolved once: the env-selected base, with any
+/// config `[theme]` overrides ([`crate::config::configured_theme_overrides`])
+/// merged in, then color-mode-adjusted.
+///
+/// Override path: `config.rs` parses `[theme]` during `KeyBindings::load`
+/// (already wired into `lib::run`) and stores a [`UiThemeOverrides`] in a
+/// crate-level `OnceLock`. This `LazyLock` is resolved lazily on the first
+/// [`ui_theme`] read — which happens at first render, after config load — so
+/// the overrides are visible by then. Absent a `[theme]` section the
+/// accessor returns `None` and the env-only base is used unchanged.
+static UI_THEME: LazyLock<UiTheme> = LazyLock::new(|| {
+    let base = resolved_base_theme();
+    match crate::config::configured_theme_overrides() {
+        Some(overrides) => base.with_overrides(overrides),
+        None => base,
+    }
+    .adjusted()
 });
 
 /// Accessor for the resolved [`UiTheme`].
@@ -386,6 +459,37 @@ pub(crate) fn ui_theme() -> &'static UiTheme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_overrides_replaces_only_specified_fields() {
+        let base = UiTheme::DARK;
+        let overrides = UiThemeOverrides {
+            accent: Some(Color::Rgb(1, 2, 3)),
+            diff_add_bg: Some(Color::Rgb(4, 5, 6)),
+            status_added: Some(Color::Green),
+            ..UiThemeOverrides::default()
+        };
+
+        let merged = base.with_overrides(&overrides);
+
+        // Overridden fields take the new value.
+        assert_eq!(merged.accent, Color::Rgb(1, 2, 3));
+        assert_eq!(merged.diff.add_bg, Color::Rgb(4, 5, 6));
+        assert_eq!(merged.status.added, Color::Green);
+        // Everything else is untouched from the base.
+        assert_eq!(merged.chrome, base.chrome);
+        assert_eq!(merged.diff.del_bg, base.diff.del_bg);
+        assert_eq!(merged.status.deleted, base.status.deleted);
+    }
+
+    #[test]
+    fn empty_overrides_leave_the_base_unchanged() {
+        let base = UiTheme::LIGHT;
+        let merged = base.with_overrides(&UiThemeOverrides::default());
+        assert_eq!(merged.accent, base.accent);
+        assert_eq!(merged.chrome, base.chrome);
+        assert_eq!(merged.diff.add_bg, base.diff.add_bg);
+    }
 
     #[test]
     fn quantize_maps_pure_colors_into_the_256_palette_range() {

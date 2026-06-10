@@ -6,10 +6,12 @@ use std::{
     collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
@@ -507,7 +509,221 @@ struct RawConfig {
     #[serde(default)]
     ui: RawUiConfig,
     #[serde(default)]
+    theme: RawThemeConfig,
+    #[serde(default)]
     keybindings: HashMap<String, RawBinding>,
+}
+
+/// Per-field color overrides for the resolved `UiTheme`, parsed from the
+/// `[theme]` config section. Each field is `Option`: a `Some` replaces that
+/// one semantic color; a `None` falls through to the env-resolved dark/light
+/// (or colorblind) default.
+///
+/// This type is owned by `config` rather than `render::theme` because the
+/// private `render::theme` module is unreachable from this top-level module,
+/// while `config` is reachable from `theme` — so the override data flows
+/// `config` → `theme` (see [`configured_theme_overrides`] and
+/// `render::theme`'s `UI_THEME` resolver). The fields mirror the `UiTheme`
+/// semantic shape with the sub-structs flattened (`status_*`, `search_*`,
+/// `diff_*`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UiThemeOverrides {
+    pub(crate) accent: Option<Color>,
+    pub(crate) chrome: Option<Color>,
+    pub(crate) selected_bg: Option<Color>,
+    pub(crate) reviewed: Option<Color>,
+    pub(crate) gutter: Option<Color>,
+    pub(crate) status_added: Option<Color>,
+    pub(crate) status_deleted: Option<Color>,
+    pub(crate) status_renamed: Option<Color>,
+    pub(crate) status_modified: Option<Color>,
+    pub(crate) search_match_bg: Option<Color>,
+    pub(crate) search_match_fg: Option<Color>,
+    pub(crate) diff_del_bg: Option<Color>,
+    pub(crate) diff_add_bg: Option<Color>,
+    pub(crate) diff_del_bg_focused: Option<Color>,
+    pub(crate) diff_add_bg_focused: Option<Color>,
+    pub(crate) diff_del_emphasis: Option<Color>,
+    pub(crate) diff_add_emphasis: Option<Color>,
+}
+
+impl UiThemeOverrides {
+    /// True when no field is set (the `[theme]` section was absent or empty),
+    /// so the resolver can keep the env-only default unchanged.
+    fn is_empty(&self) -> bool {
+        *self == UiThemeOverrides::default()
+    }
+}
+
+impl PartialEq for UiThemeOverrides {
+    fn eq(&self, other: &Self) -> bool {
+        // ratatui::Color is PartialEq; derive would need it on every field, but
+        // Option<Color> already is. A field-by-field comparison keeps the
+        // is_empty() default check honest without deriving on a foreign type.
+        self.accent == other.accent
+            && self.chrome == other.chrome
+            && self.selected_bg == other.selected_bg
+            && self.reviewed == other.reviewed
+            && self.gutter == other.gutter
+            && self.status_added == other.status_added
+            && self.status_deleted == other.status_deleted
+            && self.status_renamed == other.status_renamed
+            && self.status_modified == other.status_modified
+            && self.search_match_bg == other.search_match_bg
+            && self.search_match_fg == other.search_match_fg
+            && self.diff_del_bg == other.diff_del_bg
+            && self.diff_add_bg == other.diff_add_bg
+            && self.diff_del_bg_focused == other.diff_del_bg_focused
+            && self.diff_add_bg_focused == other.diff_add_bg_focused
+            && self.diff_del_emphasis == other.diff_del_emphasis
+            && self.diff_add_emphasis == other.diff_add_emphasis
+    }
+}
+
+/// Parse a `[theme]` color value into a ratatui [`Color`].
+///
+/// Accepts a `#rrggbb` (or `#rgb`) hex string → `Color::Rgb`, or one of the
+/// named ANSI colors (`black`, `red`, `green`, `yellow`, `blue`, `magenta`,
+/// `cyan`, `white`, `gray`/`grey`, the `bright-*`/`light-*` variants, and
+/// `reset`). Names are case-insensitive. Anything else is a hard error so a
+/// typo surfaces at config-load time.
+fn parse_color(value: &str) -> Result<Color> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return parse_hex_color(hex)
+            .with_context(|| format!("invalid hex color {trimmed:?} (expected #rrggbb or #rgb)"));
+    }
+
+    let named = match trimmed.to_ascii_lowercase().as_str() {
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "white" => Color::White,
+        "gray" | "grey" | "darkgray" | "dark-gray" | "dark-grey" => Color::DarkGray,
+        "bright-black" | "light-black" => Color::DarkGray,
+        "bright-red" | "light-red" => Color::LightRed,
+        "bright-green" | "light-green" => Color::LightGreen,
+        "bright-yellow" | "light-yellow" => Color::LightYellow,
+        "bright-blue" | "light-blue" => Color::LightBlue,
+        "bright-magenta" | "light-magenta" => Color::LightMagenta,
+        "bright-cyan" | "light-cyan" => Color::LightCyan,
+        "bright-white" | "light-white" => Color::White,
+        "reset" => Color::Reset,
+        other => bail!("unknown color {other:?} (use #rrggbb hex or a named ANSI color)"),
+    };
+    Ok(named)
+}
+
+/// Parse the digits after the leading `#` of a hex color: 6 digits → 8-bit
+/// channels, 3 digits → expanded shorthand (`f0a` → `ff00aa`).
+fn parse_hex_color(hex: &str) -> Result<Color> {
+    let bytes = match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16)?;
+            let g = u8::from_str_radix(&hex[2..4], 16)?;
+            let b = u8::from_str_radix(&hex[4..6], 16)?;
+            (r, g, b)
+        }
+        3 => {
+            let expand = |c: &str| -> Result<u8> {
+                let v = u8::from_str_radix(c, 16)?;
+                Ok(v * 17) // 0xN -> 0xNN
+            };
+            (
+                expand(&hex[0..1])?,
+                expand(&hex[1..2])?,
+                expand(&hex[2..3])?,
+            )
+        }
+        _ => bail!("hex color must have 3 or 6 digits"),
+    };
+    Ok(Color::Rgb(bytes.0, bytes.1, bytes.2))
+}
+
+/// Serde view of the `[theme]` section. `deny_unknown_fields` turns a
+/// misspelled key (`acent = "#fff"`) into a hard error. Every value is an
+/// optional color string; conversion to [`Color`] (and its validation) happens
+/// in [`UiThemeOverrides::try_from`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawThemeConfig {
+    accent: Option<String>,
+    chrome: Option<String>,
+    selected_bg: Option<String>,
+    reviewed: Option<String>,
+    gutter: Option<String>,
+    status_added: Option<String>,
+    status_deleted: Option<String>,
+    status_renamed: Option<String>,
+    status_modified: Option<String>,
+    search_match_bg: Option<String>,
+    search_match_fg: Option<String>,
+    diff_del_bg: Option<String>,
+    diff_add_bg: Option<String>,
+    diff_del_bg_focused: Option<String>,
+    diff_add_bg_focused: Option<String>,
+    diff_del_emphasis: Option<String>,
+    diff_add_emphasis: Option<String>,
+}
+
+impl TryFrom<RawThemeConfig> for UiThemeOverrides {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawThemeConfig) -> Result<Self> {
+        // Parse each optional color string, attributing a bad value to its key.
+        let parse = |key: &str, value: Option<String>| -> Result<Option<Color>> {
+            value
+                .map(|v| parse_color(&v).with_context(|| format!("invalid theme color for {key}")))
+                .transpose()
+        };
+
+        Ok(UiThemeOverrides {
+            accent: parse("accent", raw.accent)?,
+            chrome: parse("chrome", raw.chrome)?,
+            selected_bg: parse("selected_bg", raw.selected_bg)?,
+            reviewed: parse("reviewed", raw.reviewed)?,
+            gutter: parse("gutter", raw.gutter)?,
+            status_added: parse("status_added", raw.status_added)?,
+            status_deleted: parse("status_deleted", raw.status_deleted)?,
+            status_renamed: parse("status_renamed", raw.status_renamed)?,
+            status_modified: parse("status_modified", raw.status_modified)?,
+            search_match_bg: parse("search_match_bg", raw.search_match_bg)?,
+            search_match_fg: parse("search_match_fg", raw.search_match_fg)?,
+            diff_del_bg: parse("diff_del_bg", raw.diff_del_bg)?,
+            diff_add_bg: parse("diff_add_bg", raw.diff_add_bg)?,
+            diff_del_bg_focused: parse("diff_del_bg_focused", raw.diff_del_bg_focused)?,
+            diff_add_bg_focused: parse("diff_add_bg_focused", raw.diff_add_bg_focused)?,
+            diff_del_emphasis: parse("diff_del_emphasis", raw.diff_del_emphasis)?,
+            diff_add_emphasis: parse("diff_add_emphasis", raw.diff_add_emphasis)?,
+        })
+    }
+}
+
+/// Config-driven theme overrides, set once at config-load time and read by the
+/// `render::theme` resolver. `None` (the unset state, or an empty `[theme]`
+/// section) leaves the env-resolved theme in force.
+static THEME_OVERRIDES: OnceLock<UiThemeOverrides> = OnceLock::new();
+
+/// The config `[theme]` overrides, if a non-empty `[theme]` section was loaded.
+/// Consumed by `render::theme`'s `UI_THEME` resolver. Returns `None` when no
+/// overrides were installed, so the env-only theme is used unchanged.
+pub(crate) fn configured_theme_overrides() -> Option<&'static UiThemeOverrides> {
+    THEME_OVERRIDES.get()
+}
+
+/// Store the parsed `[theme]` overrides for the resolver to pick up. A no-op
+/// when there is nothing to override (empty section), so `configured_theme_overrides`
+/// keeps returning `None` and the env default stands. Idempotent: a second
+/// call (e.g. in tests) is ignored once the slot is set.
+fn install_theme_overrides(overrides: UiThemeOverrides) {
+    if overrides.is_empty() {
+        return;
+    }
+    let _ = THEME_OVERRIDES.set(overrides);
 }
 
 #[derive(Clone, Debug)]
@@ -550,8 +766,9 @@ impl KeyBindings {
 
         let contents = fs::read_to_string(&path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        apply_config(&mut keybindings, &mut ui, &contents)
+        let theme_overrides = apply_config(&mut keybindings, &mut ui, &contents)
             .with_context(|| format!("failed to parse config file {}", path.display()))?;
+        install_theme_overrides(theme_overrides);
 
         Ok((keybindings, ui))
     }
@@ -582,13 +799,25 @@ fn default_config_path() -> Option<PathBuf> {
 }
 
 /// Parse the whole config file with toml + serde, then fold the result into
-/// `keybindings`/`ui`. The file/section structure (and unknown-key rejection)
-/// is handled by serde via [`RawConfig`]; the key-binding string grammar stays
-/// hand-rolled in [`parse_key_binding`].
-fn apply_config(keybindings: &mut KeyBindings, ui: &mut UiConfig, contents: &str) -> Result<()> {
+/// `keybindings`/`ui` and return the parsed `[theme]` color overrides. The
+/// file/section structure (and unknown-key rejection) is handled by serde via
+/// [`RawConfig`]; the key-binding string grammar stays hand-rolled in
+/// [`parse_key_binding`].
+///
+/// Pure aside from its `keybindings`/`ui` out-params: the global theme install
+/// happens in [`KeyBindings::load`], so tests can assert on the returned
+/// overrides without touching the process-wide `THEME_OVERRIDES` slot.
+fn apply_config(
+    keybindings: &mut KeyBindings,
+    ui: &mut UiConfig,
+    contents: &str,
+) -> Result<UiThemeOverrides> {
     let raw: RawConfig = toml::from_str(contents).context("invalid config")?;
 
     *ui = UiConfig::from(raw.ui);
+
+    let theme_overrides =
+        UiThemeOverrides::try_from(raw.theme).context("invalid [theme] section")?;
 
     for (name, binding) in &raw.keybindings {
         let action =
@@ -599,7 +828,7 @@ fn apply_config(keybindings: &mut KeyBindings, ui: &mut UiConfig, contents: &str
         keybindings.set_action_bindings(action, bindings);
     }
 
-    Ok(())
+    Ok(theme_overrides)
 }
 
 impl KeyBindings {
@@ -1124,5 +1353,109 @@ mod tests {
             bindings.action_for_key(key(KeyCode::Down, KeyModifiers::empty())),
             Some(Action::ScrollDown)
         );
+    }
+
+    /// Parse a config string and return only the `[theme]` overrides, asserting
+    /// the rest of the parse succeeded. Avoids touching the process-global
+    /// `THEME_OVERRIDES` slot (which `apply_config` never sets).
+    fn theme_overrides_from(contents: &str) -> UiThemeOverrides {
+        apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            contents,
+        )
+        .expect("config should parse")
+    }
+
+    #[test]
+    fn theme_section_overrides_specified_colors_only() {
+        let overrides = theme_overrides_from(
+            r##"
+            [theme]
+            accent = "#ff8800"
+            diff_add_bg = "#102030"
+            status_added = "green"
+            "##,
+        );
+
+        // Specified colors are parsed (hex → Rgb, name → ANSI).
+        assert_eq!(overrides.accent, Some(Color::Rgb(0xff, 0x88, 0x00)));
+        assert_eq!(overrides.diff_add_bg, Some(Color::Rgb(0x10, 0x20, 0x30)));
+        assert_eq!(overrides.status_added, Some(Color::Green));
+        // Unspecified colors fall through (None → resolver keeps the default).
+        assert_eq!(overrides.chrome, None);
+        assert_eq!(overrides.diff_del_bg, None);
+        assert!(!overrides.is_empty());
+    }
+
+    #[test]
+    fn theme_section_accepts_three_digit_hex() {
+        let overrides = theme_overrides_from(
+            r##"
+            [theme]
+            accent = "#f0a"
+            "##,
+        );
+        // #f0a expands to #ff00aa.
+        assert_eq!(overrides.accent, Some(Color::Rgb(0xff, 0x00, 0xaa)));
+    }
+
+    #[test]
+    fn absent_theme_section_yields_no_overrides() {
+        let overrides = theme_overrides_from(
+            r#"
+            [ui]
+            tree = true
+            "#,
+        );
+        assert!(
+            overrides.is_empty(),
+            "no [theme] section should leave the env default unchanged"
+        );
+    }
+
+    #[test]
+    fn bad_theme_hex_is_rejected() {
+        let error = apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            r##"
+            [theme]
+            accent = "#zzzz"
+            "##,
+        )
+        .expect_err("bad hex should be rejected");
+
+        assert!(
+            error.to_string().contains("[theme]"),
+            "error should mention the theme section: {error}"
+        );
+    }
+
+    #[test]
+    fn unknown_theme_color_name_is_rejected() {
+        apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            r#"
+            [theme]
+            accent = "chartreuse"
+            "#,
+        )
+        .expect_err("unknown color name should be rejected");
+    }
+
+    #[test]
+    fn unknown_theme_key_is_rejected() {
+        // deny_unknown_fields: a misspelled theme key is a hard error.
+        apply_config(
+            &mut KeyBindings::default(),
+            &mut UiConfig::default(),
+            r##"
+            [theme]
+            acent = "#ffffff"
+            "##,
+        )
+        .expect_err("misspelled theme key should be rejected");
     }
 }
