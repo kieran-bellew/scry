@@ -77,6 +77,9 @@ pub(crate) enum Effect {
     OpenEditor(String, LineNumber),
     /// Path to copy to the system clipboard.
     CopyPath(String),
+    /// (label, unified-diff text) to copy to the system clipboard. The label
+    /// ("hunk" / "file diff") feeds the confirmation notice.
+    CopyDiff(&'static str, String),
     /// (path, head line, text) of a note to record.
     AddNote(String, LineNumber, String),
     /// Export all notes to the clipboard.
@@ -1197,6 +1200,189 @@ fn build_hunk_line_range(
     range
 }
 
+/// Lines of standard context emitted around each change block when
+/// reconstructing unified-diff text.
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// A reconstructed unified-diff hunk: the `@@ … @@` header plus its body lines
+/// (each already carrying its ` `/`-`/`+` prefix and a trailing newline). Kept
+/// as a distinct type so a later staging feature can stitch selected hunks back
+/// into an `git apply`-able patch without re-deriving any of this.
+struct ReconstructedHunk {
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+    body: Vec<String>,
+}
+
+impl ReconstructedHunk {
+    fn render(&self) -> String {
+        let mut out = format!(
+            "@@ -{},{} +{},{} @@\n",
+            self.old_start, self.old_count, self.new_start, self.new_count
+        );
+        for line in &self.body {
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+/// `--- a/… ` / `+++ b/… ` header pair for a file's reconstructed diff. Uses the
+/// base/head paths so renames render with the correct old → new sides, falling
+/// back to the display path (and `/dev/null` for pure adds/deletes).
+fn diff_file_header(file: &DiffFileView) -> String {
+    let descriptor = &file.descriptor;
+    let old = descriptor
+        .base_path
+        .as_deref()
+        .map(|path| format!("a/{path}"))
+        .unwrap_or_else(|| "/dev/null".to_string());
+    let new = descriptor
+        .head_path
+        .as_deref()
+        .map(|path| format!("b/{path}"))
+        .unwrap_or_else(|| "/dev/null".to_string());
+    format!("--- {old}\n+++ {new}\n")
+}
+
+/// A maximal run of non-context unified rows, as a half-open row range
+/// `[start, end)` into `file.unified_rows`.
+fn unified_change_blocks(file: &DiffFileView) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    let rows = &file.unified_rows;
+    while index < rows.len() {
+        if rows[index].kind == UnifiedRowKind::Context {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < rows.len() && rows[index].kind != UnifiedRowKind::Context {
+            index += 1;
+        }
+        blocks.push((start, index));
+    }
+    blocks
+}
+
+/// Reconstruct one unified-diff hunk covering the change block at unified-row
+/// range `[block_start, block_end)`, padded with up to [`DIFF_CONTEXT_LINES`] of
+/// surrounding context. Returns `None` if the range carries no line content.
+fn reconstruct_hunk(
+    file: &DiffFileView,
+    block_start: usize,
+    block_end: usize,
+) -> Option<ReconstructedHunk> {
+    let rows = &file.unified_rows;
+    let first = block_start.saturating_sub(DIFF_CONTEXT_LINES);
+    let last = (block_end + DIFF_CONTEXT_LINES).min(rows.len());
+
+    let mut body = Vec::new();
+    let mut old_start = None;
+    let mut new_start = None;
+    let mut old_count = 0;
+    let mut new_count = 0;
+
+    for row in &rows[first..last] {
+        let (prefix, content, left, right) = match row.kind {
+            UnifiedRowKind::Context => (
+                ' ',
+                row.right_index
+                    .and_then(|index| file.right_lines.get(index))
+                    .or_else(|| row.left_index.and_then(|index| file.left_lines.get(index))),
+                row.left_index,
+                row.right_index,
+            ),
+            UnifiedRowKind::Deleted => (
+                '-',
+                row.left_index.and_then(|index| file.left_lines.get(index)),
+                row.left_index,
+                None,
+            ),
+            UnifiedRowKind::Added => (
+                '+',
+                row.right_index
+                    .and_then(|index| file.right_lines.get(index)),
+                None,
+                row.right_index,
+            ),
+            // Aligned-only kind; unified_rows never carries it.
+            UnifiedRowKind::Changed => continue,
+        };
+        let Some(content) = content else { continue };
+
+        if let Some(left) = left {
+            old_start.get_or_insert(left + 1);
+            old_count += 1;
+        }
+        if let Some(right) = right {
+            new_start.get_or_insert(right + 1);
+            new_count += 1;
+        }
+        body.push(format!("{prefix}{content}\n"));
+    }
+
+    if body.is_empty() {
+        return None;
+    }
+    Some(ReconstructedHunk {
+        old_start: old_start.unwrap_or(0),
+        old_count,
+        new_start: new_start.unwrap_or(0),
+        new_count,
+        body,
+    })
+}
+
+/// Rebuild the whole-file unified diff (header + every hunk) from the model.
+pub(crate) fn reconstruct_file_diff(file: &DiffFileView) -> String {
+    let mut out = diff_file_header(file);
+    for (start, end) in unified_change_blocks(file) {
+        if let Some(hunk) = reconstruct_hunk(file, start, end) {
+            out.push_str(&hunk.render());
+        }
+    }
+    out
+}
+
+/// Rebuild the unified diff for just the focused hunk. `focused_raw_lines` are
+/// raw row indexes in `view_mode`'s row model (the focus set carried on
+/// `AppState`); they're mapped back to a content line and then to the
+/// unified-row change block that contains it. Returns `None` when nothing is
+/// focused or the focus can't be resolved to a change block.
+pub(crate) fn reconstruct_focused_hunk(
+    file: &DiffFileView,
+    focused_raw_lines: &HashSet<usize>,
+    view_mode: ViewMode,
+) -> Option<String> {
+    let anchor_raw = *focused_raw_lines.iter().min()?;
+
+    // Resolve the focused anchor to (left_content, right_content) line indexes.
+    let (left_target, right_target) = match view_mode {
+        ViewMode::Unified => {
+            let row = file.unified_rows.get(anchor_raw)?;
+            (row.left_index, row.right_index)
+        }
+        // Side-by-side focus indexes are line indexes shared across both panes.
+        ViewMode::SideBySide => (Some(anchor_raw), Some(anchor_raw)),
+    };
+
+    let block = unified_change_blocks(file)
+        .into_iter()
+        .find(|&(start, end)| {
+            file.unified_rows[start..end].iter().any(|row| {
+                (left_target.is_some() && row.left_index == left_target)
+                    || (right_target.is_some() && row.right_index == right_target)
+            })
+        })?;
+
+    let header = diff_file_header(file);
+    let hunk = reconstruct_hunk(file, block.0, block.1)?;
+    Some(format!("{header}{}", hunk.render()))
+}
+
 fn build_search_match_line_indexes(
     file: &DiffFileView,
     query: &str,
@@ -1378,6 +1564,27 @@ pub(crate) fn handle_keypress(
         };
     }
 
+    // Copy diff text to the clipboard. These keys aren't part of the bindable
+    // action table (config.rs is owned by another lane), so they're matched
+    // here directly: `ctrl-y` copies the whole-file diff, `Y` the focused hunk
+    // (falling back to the whole file when no hunk is focused).
+    if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return Effect::CopyDiff("file diff", reconstruct_file_diff(&files[app.file_index]));
+    }
+    if matches!(key.code, KeyCode::Char('Y')) && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        let file = &files[app.file_index];
+        return match app
+            .focused_hunk_lines
+            .as_ref()
+            .and_then(|lines| reconstruct_focused_hunk(file, lines, app.prefs.view_mode))
+        {
+            Some(text) => Effect::CopyDiff("hunk", text),
+            None => Effect::CopyDiff("file diff", reconstruct_file_diff(file)),
+        };
+    }
+
     match keybindings.action_for_key(key) {
         Some(action) => app.dispatch_action(action, files, rows),
         None => Effect::None,
@@ -1550,7 +1757,10 @@ pub(crate) fn handle_mouse(
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, build_search_match_line_indexes, next_match_index};
+    use super::{
+        AppState, build_search_match_line_indexes, next_match_index, reconstruct_file_diff,
+        reconstruct_focused_hunk,
+    };
     use crate::model::{
         DiffFileDescriptor, DiffFileView, FileContentSource, PaneOffsets, ViewMode,
     };
@@ -1738,6 +1948,40 @@ mod tests {
             build_search_match_line_indexes(&file, "alpha", ViewMode::Unified),
             vec![0]
         );
+    }
+
+    #[test]
+    fn reconstruct_file_diff_emits_header_hunk_and_prefixes() {
+        let file = with_unified_rows(create_test_file(
+            &["alpha", "old-line", "tail"],
+            &["alpha", "new-line", "tail"],
+        ));
+        let diff = reconstruct_file_diff(&file);
+
+        assert!(diff.starts_with("--- a/src/main.rs\n+++ b/src/main.rs\n"));
+        // One change block (deleted+added), padded with the surrounding context.
+        assert!(diff.contains("@@ -1,3 +1,3 @@\n"));
+        assert!(diff.contains(" alpha\n"));
+        assert!(diff.contains("-old-line\n"));
+        assert!(diff.contains("+new-line\n"));
+        assert!(diff.contains(" tail\n"));
+    }
+
+    #[test]
+    fn reconstruct_focused_hunk_returns_single_hunk() {
+        let file = with_unified_rows(create_test_file(
+            &["alpha", "old-line", "tail"],
+            &["alpha", "new-line", "tail"],
+        ));
+        // Unified focus indexes are unified_rows indexes; row 1 is the deletion.
+        let focus: HashSet<usize> = [1usize, 2].into_iter().collect();
+
+        let hunk = reconstruct_focused_hunk(&file, &focus, ViewMode::Unified).unwrap();
+        assert!(hunk.starts_with("--- a/src/main.rs\n+++ b/src/main.rs\n"));
+        assert!(hunk.contains("-old-line\n"));
+        assert!(hunk.contains("+new-line\n"));
+        // Exactly one hunk header.
+        assert_eq!(hunk.matches("@@ ").count(), 1);
     }
 
     #[test]

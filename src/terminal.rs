@@ -333,6 +333,16 @@ where
                                 self.app.push_log(notice.clone());
                                 self.app.notice = Some(notice);
                             }
+                            Effect::CopyDiff(label, text) => {
+                                // copy_to_clipboard echoes the copied text in its
+                                // notice (fine for a path); a multi-line diff would
+                                // be unreadable, so report by label + line count.
+                                let lines = text.lines().count();
+                                let _ = copy_to_clipboard(&text);
+                                let notice = format!("copied {label} ({lines} lines)");
+                                self.app.push_log(notice.clone());
+                                self.app.notice = Some(notice);
+                            }
                             Effect::AddNote(path, line, text) => {
                                 self.note_store.add(&path, line, &text);
                                 self.note_store.persist()?;
