@@ -299,8 +299,8 @@ Diagnostics:
 
 ## Contributing
 
-See `CONTRIBUTING.md` for local setup, commit message conventions, and release/versioning rules.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, commit message conventions, and release/versioning rules.
 
 ## Architecture and Extension Guide
 
-For a module-level map and extension plan, see `docs/architecture.md`.
+For a module-level map and extension plan, see [docs/architecture.md](docs/architecture.md).

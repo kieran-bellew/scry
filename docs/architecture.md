@@ -204,5 +204,5 @@ cli ──▶ git ───────▶ diff ──────▶ model ─�
 - **New persisted state** → follow `review.rs`/`note.rs`: a small store under
   `.git/scry/`, keyed by comparison scope where it should not leak across ranges.
 
-See `CONTRIBUTING.md` for local setup, commit conventions, and the
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for local setup, commit conventions, and the
 release/versioning rules.
