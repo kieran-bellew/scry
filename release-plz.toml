@@ -1,0 +1,13 @@
+# release-plz: automated version bumping + changelog from conventional commits.
+# It owns versioning; cargo-dist (release.yml) owns building + publishing the
+# GitHub release on the tag release-plz pushes.
+[workspace]
+# Push the git tag (this is what fires cargo-dist's release.yml).
+git_tag_enable = true
+# Do NOT create the GitHub release here — cargo-dist creates it on the tag and
+# uploads the binaries. Two creators would collide.
+git_release_enable = false
+# No crates.io publish (not set up; Tier 3, deferred).
+publish = false
+# Keep the existing Keep-a-Changelog file updated in place.
+changelog_update = true
