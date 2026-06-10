@@ -116,7 +116,13 @@ pub(crate) enum InputMode {
     #[default]
     Normal,
     Search(String),
-    Goto(String),
+    /// Go-to-file fuzzy finder. `buffer` is the live filter; `selected` is the
+    /// highlighted index into the filtered match set
+    /// (`filtered_file_indexes(files, buffer)`), navigable with the arrow keys.
+    Goto {
+        buffer: String,
+        selected: usize,
+    },
     Note(String),
 }
 
@@ -865,13 +871,26 @@ impl AppState {
     /// The live go-to-file filter ("" when inactive) — filters the tree.
     pub(crate) fn goto_filter(&self) -> &str {
         match &self.input_mode {
-            InputMode::Goto(buffer) => buffer,
+            InputMode::Goto { buffer, .. } => buffer,
             _ => "",
         }
     }
 
     pub(crate) fn is_goto_input_mode(&self) -> bool {
-        matches!(self.input_mode, InputMode::Goto(_))
+        matches!(self.input_mode, InputMode::Goto { .. })
+    }
+
+    /// While in go-to-file mode, the file index of the currently highlighted
+    /// match (the `selected`-th entry of the filtered list), or `None` when not
+    /// in goto mode or the match set is empty. The renderer uses this to
+    /// highlight the goto-selected file rather than the open `file_index`.
+    pub(crate) fn goto_selected_file_index(&self, files: &[DiffFileView]) -> Option<usize> {
+        match &self.input_mode {
+            InputMode::Goto { buffer, selected } => {
+                filtered_file_indexes(files, buffer).get(*selected).copied()
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn search_status_text(&self) -> String {
@@ -880,7 +899,12 @@ impl AppState {
         }
         match &self.input_mode {
             InputMode::Note(buffer) => return format!("note: {buffer}"),
-            InputMode::Goto(buffer) => return format!("goto: {buffer}"),
+            // `selected` is 0-based into the filtered match set; show it 1-based
+            // as a match position. The total isn't available here (it needs
+            // `files`), so the renderer-side highlight carries the rest.
+            InputMode::Goto { buffer, selected } => {
+                return format!("goto: {buffer} (#{})", selected + 1);
+            }
             // Live prompt: show the mode flags and any standing compile error so
             // an invalid pattern is visible while it is being typed/fixed.
             InputMode::Search(buffer) => {
@@ -1151,24 +1175,43 @@ impl AppState {
         files: &[DiffFileView],
         rows: u16,
     ) -> Option<Effect> {
-        if let InputMode::Goto(buffer) = &mut self.input_mode {
+        if let InputMode::Goto { buffer, selected } = &mut self.input_mode {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Enter => {
-                    let target = filtered_file_indexes(files, buffer).first().copied();
+                    // Jump to the highlighted match (not just the first).
+                    let target = filtered_file_indexes(files, buffer).get(*selected).copied();
                     self.input_mode = InputMode::Normal;
                     if let Some(file_index) = target {
                         self.select_file(file_index, files);
                     }
                 }
                 KeyCode::Esc => self.input_mode = InputMode::Normal,
+                // Arrow keys (and Ctrl-N / Ctrl-P) move the highlight within the
+                // current match set, clamped. j/k are NOT used — they type into
+                // the filter buffer.
+                KeyCode::Down => {
+                    let match_count = filtered_file_indexes(files, buffer).len();
+                    if match_count > 0 {
+                        *selected = (*selected + 1).min(match_count - 1);
+                    }
+                }
+                KeyCode::Char('n') if ctrl => {
+                    let match_count = filtered_file_indexes(files, buffer).len();
+                    if match_count > 0 {
+                        *selected = (*selected + 1).min(match_count - 1);
+                    }
+                }
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Char('p') if ctrl => *selected = selected.saturating_sub(1),
                 KeyCode::Backspace => {
                     let _ = buffer.pop();
+                    // The match set changed — reset the highlight so it stays valid.
+                    *selected = 0;
                 }
-                KeyCode::Char(ch)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
+                KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                     buffer.push(ch);
+                    *selected = 0;
                 }
                 _ => {}
             }
@@ -1359,7 +1402,10 @@ impl AppState {
                 Effect::CopyPath(files[self.file_index].descriptor.display_path.clone())
             }
             Action::GotoFile => {
-                self.input_mode = InputMode::Goto(String::new());
+                self.input_mode = InputMode::Goto {
+                    buffer: String::new(),
+                    selected: 0,
+                };
                 Effect::None
             }
             Action::Help => {
@@ -2759,6 +2805,191 @@ mod tests {
 
         assert!(!app.is_goto_input_mode());
         assert_eq!(app.file_index, 0);
+    }
+
+    /// Build three same-directory files so a one-letter filter ("s") keeps all
+    /// three in the filtered match set, letting arrow navigation pick a
+    /// non-first match.
+    fn goto_three_files() -> Vec<DiffFileView> {
+        let mut a = create_test_file(&["a"], &["a"]);
+        a.descriptor.display_path = "src/alpha.rs".to_string();
+        let mut b = create_test_file(&["b"], &["b"]);
+        b.descriptor.display_path = "src/bravo.rs".to_string();
+        let mut c = create_test_file(&["c"], &["c"]);
+        c.descriptor.display_path = "src/charlie.rs".to_string();
+        vec![a, b, c]
+    }
+
+    #[test]
+    fn goto_arrow_down_selects_and_enter_jumps_to_highlighted_match() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = goto_three_files();
+        let mut app = AppState::new(3, vec![false; 3], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('t')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        // Filter that keeps all three (all under src/).
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('s')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.goto_filter(), "s");
+        // Highlight starts on the first match.
+        assert_eq!(app.goto_selected_file_index(&files), Some(0));
+
+        // Arrow down twice -> third match highlighted, render reflects it.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Down),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Down),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.goto_selected_file_index(&files), Some(2));
+
+        // Enter jumps to the highlighted (non-first) match and exits goto mode.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Enter),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert!(!app.is_goto_input_mode());
+        assert_eq!(app.file_index, 2);
+    }
+
+    #[test]
+    fn goto_arrow_selection_is_clamped_to_match_set() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = goto_three_files();
+        let mut app = AppState::new(3, vec![false; 3], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('t')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('s')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+
+        // Up at the top clamps to 0.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Up),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.goto_selected_file_index(&files), Some(0));
+
+        // Five downs clamp to the last match (index 2 of 3).
+        for _ in 0..5 {
+            super::handle_keypress(
+                KeyEvent::from(KeyCode::Down),
+                &files,
+                &mut app,
+                40,
+                &keybindings,
+            );
+        }
+        assert_eq!(app.goto_selected_file_index(&files), Some(2));
+    }
+
+    #[test]
+    fn goto_editing_filter_resets_selection() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let files = goto_three_files();
+        let mut app = AppState::new(3, vec![false; 3], ViewMode::SideBySide);
+        let keybindings = crate::config::KeyBindings::default();
+
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('t')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('s')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        // Move selection off the first match.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Down),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Down),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.goto_selected_file_index(&files), Some(2));
+
+        // Typing another char must clamp/reset selection back to the first match
+        // so it stays valid against the new (possibly smaller) match set.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Char('r')),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.goto_filter(), "sr");
+        assert_eq!(app.goto_selected_file_index(&files), Some(0));
+
+        // Backspace edits also reset.
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Down),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        super::handle_keypress(
+            KeyEvent::from(KeyCode::Backspace),
+            &files,
+            &mut app,
+            40,
+            &keybindings,
+        );
+        assert_eq!(app.goto_filter(), "s");
+        assert_eq!(app.goto_selected_file_index(&files), Some(0));
     }
 
     #[test]
