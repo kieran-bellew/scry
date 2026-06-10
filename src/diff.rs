@@ -140,21 +140,31 @@ fn parse_null_separated_list(raw_output: &[u8]) -> Vec<String> {
     split_null_terminated(raw_output)
 }
 
+/// Append the comparison's pathspec to a built `git` arg list, prefixed by the
+/// `--` separator so git treats the trailing tokens as paths, not revisions.
+/// No-op when the comparison carries no pathspec.
+fn append_pathspec(args: &mut Vec<String>, comparison: &ResolvedComparison) {
+    if comparison.pathspec.is_empty() {
+        return;
+    }
+    args.push("--".to_string());
+    args.extend(comparison.pathspec.iter().cloned());
+}
+
 pub(crate) fn get_diff_file_descriptors(
     repo_root: &Path,
     comparison: &ResolvedComparison,
 ) -> Result<Vec<DiffFileDescriptor>> {
     if comparison.includes_uncommitted {
-        let tracked_output = run_git(
-            [
-                "diff",
-                "--name-status",
-                "--find-renames",
-                "-z",
-                comparison.base_commit.as_str(),
-            ],
-            repo_root,
-        )?;
+        let mut tracked_args = vec![
+            "diff".to_string(),
+            "--name-status".to_string(),
+            "--find-renames".to_string(),
+            "-z".to_string(),
+            comparison.base_commit.clone(),
+        ];
+        append_pathspec(&mut tracked_args, comparison);
+        let tracked_output = run_git(tracked_args, repo_root)?;
 
         let mut descriptors = parse_diff_name_status_output(
             &tracked_output,
@@ -172,10 +182,14 @@ pub(crate) fn get_diff_file_descriptors(
             })
             .collect();
 
-        let untracked_output = run_git(
-            ["ls-files", "--others", "--exclude-standard", "-z"],
-            repo_root,
-        )?;
+        let mut untracked_args = vec![
+            "ls-files".to_string(),
+            "--others".to_string(),
+            "--exclude-standard".to_string(),
+            "-z".to_string(),
+        ];
+        append_pathspec(&mut untracked_args, comparison);
+        let untracked_output = run_git(untracked_args, repo_root)?;
         let untracked_paths = parse_null_separated_list(&untracked_output);
 
         for untracked_path in untracked_paths {
@@ -197,16 +211,15 @@ pub(crate) fn get_diff_file_descriptors(
         return Ok(descriptors);
     }
 
-    let committed_output = run_git(
-        [
-            "diff",
-            "--name-status",
-            "--find-renames",
-            "-z",
-            &format!("{}..{}", comparison.base_commit, comparison.head_commit),
-        ],
-        repo_root,
-    )?;
+    let mut committed_args = vec![
+        "diff".to_string(),
+        "--name-status".to_string(),
+        "--find-renames".to_string(),
+        "-z".to_string(),
+        format!("{}..{}", comparison.base_commit, comparison.head_commit),
+    ];
+    append_pathspec(&mut committed_args, comparison);
+    let committed_output = run_git(committed_args, repo_root)?;
 
     Ok(parse_diff_name_status_output(
         &committed_output,
@@ -449,6 +462,9 @@ fn batch_line_highlights(
         ));
     }
     diff_args.push("--".to_string());
+    // The `--` separator is already pushed above; append paths after it so the
+    // batched highlight diff is scoped to the same pathspec as the file list.
+    diff_args.extend(comparison.pathspec.iter().cloned());
 
     match run_git_text(diff_args, repo_root) {
         Ok(diff_output) => split_batch_diff_output(&diff_output),
@@ -1828,6 +1844,7 @@ mod tests {
                 details: Vec::new(),
                 ahead_count: None,
                 includes_uncommitted: false,
+                pathspec: Vec::new(),
             }
         }
 

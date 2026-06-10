@@ -147,6 +147,7 @@ fn resolve_upstream_ahead_comparison(
         ],
         ahead_count: Some(ahead_count),
         includes_uncommitted: false,
+        pathspec: Vec::new(),
     })
 }
 
@@ -177,6 +178,7 @@ fn resolve_range_comparison(
         details: vec![format!("commits in range: {commit_count}")],
         ahead_count: None,
         includes_uncommitted: false,
+        pathspec: Vec::new(),
     })
 }
 
@@ -201,6 +203,7 @@ fn resolve_only_uncommitted_comparison(repo_root: &Path) -> Result<ResolvedCompa
         ],
         ahead_count: None,
         includes_uncommitted: true,
+        pathspec: Vec::new(),
     })
 }
 
@@ -312,6 +315,7 @@ fn build_commit_scope_comparison(
         ],
         ahead_count: None,
         includes_uncommitted: false,
+        pathspec: Vec::new(),
     }
 }
 
@@ -345,23 +349,27 @@ pub(crate) fn resolve_comparison(
     repo_root: &Path,
     options: &CliOptions,
 ) -> Result<ResolvedComparison> {
-    if options.only_uncommitted {
-        return resolve_only_uncommitted_comparison(repo_root);
-    }
+    let mut comparison = if options.only_uncommitted {
+        resolve_only_uncommitted_comparison(repo_root)?
+    } else {
+        match options.strategy_id {
+            StrategyId::Range => {
+                let base_ref = options
+                    .base_ref
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing base reference for range strategy"))?;
+                resolve_range_comparison(repo_root, base_ref, &options.head_ref)?
+            }
+            StrategyId::UpstreamAhead => {
+                resolve_upstream_ahead_comparison(repo_root, &options.head_ref)?
+            }
+            StrategyId::OnlyUncommitted => resolve_only_uncommitted_comparison(repo_root)?,
+        }
+    };
 
-    match options.strategy_id {
-        StrategyId::Range => {
-            let base_ref = options
-                .base_ref
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("missing base reference for range strategy"))?;
-            resolve_range_comparison(repo_root, base_ref, &options.head_ref)
-        }
-        StrategyId::UpstreamAhead => {
-            resolve_upstream_ahead_comparison(repo_root, &options.head_ref)
-        }
-        StrategyId::OnlyUncommitted => resolve_only_uncommitted_comparison(repo_root),
-    }
+    // The CLI pathspec narrows every strategy's diff identically.
+    comparison.pathspec = options.pathspec.clone();
+    Ok(comparison)
 }
 
 #[cfg(test)]
@@ -625,6 +633,58 @@ mod tests {
             assert_eq!(descriptor.display_path, "old_name.txt -> new_name.txt");
             // identity_path keys by the new location.
             assert_eq!(descriptor.identity_path(), "new_name.txt");
+        }
+
+        // ---- Scenario 2b: pathspec narrows the diff ------------------------
+
+        #[test]
+        fn pathspec_limits_descriptors_and_changes_scope_key() {
+            if !git_available() {
+                return;
+            }
+            use crate::review::comparison_scope_key;
+
+            let repo = init_repo();
+            let root = repo.path();
+            write_file(root, "anchor.txt", "anchor\n");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "initial"]);
+
+            // Two files changed in one commit; the pathspec should keep only one.
+            write_file(root, "src/keep.txt", "keep\n");
+            write_file(root, "other/drop.txt", "drop\n");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "two files"]);
+
+            let repo_root = get_repository_root(root).expect("repo root");
+            let full = resolve_range_comparison(&repo_root, "HEAD~1", "HEAD").expect("range");
+            let full_descriptors =
+                get_diff_file_descriptors(&repo_root, &full).expect("descriptors");
+            assert_eq!(
+                full_descriptors.len(),
+                2,
+                "both files show without a pathspec"
+            );
+
+            // Scope to src/ only.
+            let mut scoped = full.clone();
+            scoped.pathspec = vec!["src/".to_string()];
+            let scoped_descriptors =
+                get_diff_file_descriptors(&repo_root, &scoped).expect("descriptors");
+            assert_eq!(scoped_descriptors.len(), 1, "pathspec narrows to one file");
+            assert_eq!(scoped_descriptors[0].display_path, "src/keep.txt");
+
+            // The batched highlight diff (the other git invocation) is scoped too.
+            let views = build_file_views(&repo_root, &scoped, &scoped_descriptors);
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].descriptor.display_path, "src/keep.txt");
+
+            // A pathspec-limited view caches under a distinct scope key.
+            assert_ne!(
+                comparison_scope_key(&full),
+                comparison_scope_key(&scoped),
+                "pathspec must change the scope key"
+            );
         }
 
         // ---- Scenario 3: untracked files -----------------------------------

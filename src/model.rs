@@ -113,6 +113,11 @@ pub(crate) struct ResolvedComparison {
     pub(crate) details: Vec<String>,
     pub(crate) ahead_count: Option<usize>,
     pub(crate) includes_uncommitted: bool,
+    /// Optional git pathspecs (`scry -- <pathspec>...`) limiting the diff to
+    /// matching paths. Appended after `--` in the underlying `git` invocations
+    /// and folded into the comparison scope key so a pathspec-limited view caches
+    /// independently from the full diff. Empty means "no path filter".
+    pub(crate) pathspec: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

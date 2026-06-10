@@ -914,6 +914,7 @@ mod tests {
             details: Vec::new(),
             ahead_count: None,
             includes_uncommitted: false,
+            pathspec: Vec::new(),
         }
     }
 

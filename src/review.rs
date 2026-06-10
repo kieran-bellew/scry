@@ -70,6 +70,11 @@ pub(crate) fn comparison_scope_key(comparison: &ResolvedComparison) -> String {
     } else {
         "committed"
     });
+    // Fold the pathspec in so a path-limited view caches independently from the
+    // full diff (reviewed/note state must not bleed across different scopes).
+    for spec in &comparison.pathspec {
+        hasher.write_str(spec);
+    }
     hasher.finish_hex()
 }
 

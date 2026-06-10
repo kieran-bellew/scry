@@ -110,6 +110,10 @@ struct Cli {
     config: Option<PathBuf>,
     #[arg(long)]
     no_config: bool,
+    /// Optional git pathspecs after `--` that limit the diff to matching paths
+    /// (e.g. `scry -- src/ Cargo.toml`).
+    #[arg(last = true, value_name = "PATHSPEC")]
+    pathspec: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +131,7 @@ pub(crate) struct CliOptions {
     pub(crate) theme_mode: ThemeMode,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) no_config: bool,
+    pub(crate) pathspec: Vec<String>,
 }
 
 impl TryFrom<Cli> for CliOptions {
@@ -193,6 +198,7 @@ impl TryFrom<Cli> for CliOptions {
             theme_mode: value.theme,
             config_path: value.config,
             no_config: value.no_config,
+            pathspec: value.pathspec,
         })
     }
 }
@@ -221,6 +227,7 @@ mod tests {
             theme: ThemeMode::Auto,
             config: None,
             no_config: false,
+            pathspec: Vec::new(),
         }
     }
 
@@ -287,5 +294,33 @@ mod tests {
                 .to_string()
                 .contains("--config cannot be combined with --no-config")
         );
+    }
+
+    #[test]
+    fn pathspec_defaults_to_empty() {
+        let options = CliOptions::try_from(base_cli()).expect("cli options should parse");
+        assert!(options.pathspec.is_empty());
+    }
+
+    #[test]
+    fn pathspec_collects_trailing_args_after_separator() {
+        let cli = Cli::try_parse_from(["scry", "--", "src/", "Cargo.toml"])
+            .expect("trailing pathspec should parse");
+        let options = CliOptions::try_from(cli).expect("cli options should parse");
+
+        assert_eq!(
+            options.pathspec,
+            vec!["src/".to_string(), "Cargo.toml".to_string()]
+        );
+    }
+
+    #[test]
+    fn pathspec_combines_with_flags() {
+        let cli = Cli::try_parse_from(["scry", "--unified", "--", "src/cli.rs"])
+            .expect("flags plus pathspec should parse");
+        let options = CliOptions::try_from(cli).expect("cli options should parse");
+
+        assert!(options.unified);
+        assert_eq!(options.pathspec, vec!["src/cli.rs".to_string()]);
     }
 }
