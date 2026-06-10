@@ -9,6 +9,7 @@
 //! (side-by-side or unified, with the tree sidebar), the log panel, and the
 //! footer.
 
+mod decoration;
 mod layout;
 mod theme;
 
@@ -18,6 +19,7 @@ use std::collections::HashSet;
 // Re-export the layout geometry types and clamped-offset newtypes so existing
 // `render::FrameLayout` / `render::TreeWidth` / `render::SplitPercent` import
 // paths (notably from `app.rs`) resolve unchanged after the extraction.
+use decoration::{Decoration, DecorationSet, LineDecoration, compose_spans};
 pub(crate) use layout::{
     FrameLayout, SPLIT_PERCENT_MAX, SPLIT_PERCENT_MIN, SplitPercent, TREE_WIDTH_MAX,
     TREE_WIDTH_MIN, TreeWidth,
@@ -662,6 +664,11 @@ fn match_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
 
 /// Split styled spans at range boundaries and patch the style of in-range
 /// segments. Ranges are char offsets over the concatenated span text.
+///
+/// Superseded in the body render path by [`decoration::compose_spans`], which
+/// composes the layered decoration model; retained as a focused unit-test
+/// oracle for the span-splitting semantics that `compose_spans` reproduces.
+#[cfg(test)]
 fn apply_range_emphasis(
     spans: Vec<Span<'static>>,
     ranges: &[(usize, usize)],
@@ -751,6 +758,72 @@ fn emphasis_char_range_in_window(
     (end_char > start_char).then_some((start_char, end_char))
 }
 
+/// Push base-layer emphasis decorations for a side-by-side pane line. Resolves
+/// the emphasis background from the line's change kind, maps each emphasis
+/// char-range through the visible window, and adds an emphasis [`Decoration`]
+/// for every range that survives clipping.
+#[allow(clippy::too_many_arguments)]
+fn push_emphasis_decorations(
+    set: &mut DecorationSet,
+    emphasis: Option<&[(usize, usize)]>,
+    line_highlight_kind: LineHighlightKind,
+    content_text: &str,
+    horizontal_offset: usize,
+    content_width: usize,
+    window_text: &str,
+) {
+    let Some(ranges) = emphasis else { return };
+    let emphasis_bg = match line_highlight_kind {
+        LineHighlightKind::Deleted => ui_theme().diff.del_emphasis,
+        LineHighlightKind::Added => ui_theme().diff.add_emphasis,
+        LineHighlightKind::None => return,
+    };
+    push_window_emphasis(
+        set,
+        ranges,
+        emphasis_bg,
+        content_text,
+        horizontal_offset,
+        content_width,
+        window_text,
+    );
+}
+
+/// Map each emphasis char-range (offsets on the full normalized line) through
+/// the column-based visible window into window char offsets, and push an
+/// emphasis [`Decoration`] painting `background` for every visible range.
+fn push_window_emphasis(
+    set: &mut DecorationSet,
+    ranges: &[(usize, usize)],
+    background: Color,
+    content_text: &str,
+    horizontal_offset: usize,
+    content_width: usize,
+    window_text: &str,
+) {
+    for range in ranges {
+        if let Some((start, end)) = emphasis_char_range_in_window(
+            content_text,
+            *range,
+            horizontal_offset,
+            content_width,
+            window_text,
+        ) {
+            set.push_base(Decoration::emphasis(start, end, background));
+        }
+    }
+}
+
+/// Push override-layer search-match decorations: a highlight [`Decoration`] for
+/// every occurrence of `query` in the visible window text.
+fn push_search_decorations(set: &mut DecorationSet, window_text: &str, query: &str) {
+    let match_bg = ui_theme().search.match_bg;
+    let match_fg = ui_theme().search.match_fg;
+    for (start, end) in match_ranges(window_text, query) {
+        set.push_override(Decoration::highlight(start, end, match_bg, match_fg));
+    }
+}
+
 /// The muted gray used for all secondary chrome: rules, footer, fold markers,
 /// tree directories, and overlay titles.
 fn dir_style() -> Style {
@@ -762,23 +835,26 @@ fn horizontal_rule(columns: usize) -> Line<'static> {
     Line::styled("\u{2500}".repeat(columns.max(1)), dir_style())
 }
 
-/// Background tint for a line given its change kind and whether it is focused.
+/// Whole-row tint decoration for a line given its change kind and whether it is
+/// focused.
 ///
 /// Changed rows use the brighter `*_focused` diff tints when their hunk is
 /// focused. Unchanged context rows of the focused hunk get a subtle wash (the
 /// selected-row background) so the whole focused hunk — including the context
-/// lines that frame it — reads as one block.
-fn tint_for(kind: LineHighlightKind, focused: bool) -> Option<Color> {
+/// lines that frame it — reads as one block. The result is a [`LineDecoration`]:
+/// the row-wide overlay fill consumed as the base background for every cell.
+fn tint_for(kind: LineHighlightKind, focused: bool) -> LineDecoration {
     let theme = ui_theme();
     let palette = &theme.diff;
-    match (kind, focused) {
+    let background = match (kind, focused) {
         (LineHighlightKind::Deleted, true) => Some(palette.del_bg_focused),
         (LineHighlightKind::Deleted, false) => Some(palette.del_bg),
         (LineHighlightKind::Added, true) => Some(palette.add_bg_focused),
         (LineHighlightKind::Added, false) => Some(palette.add_bg),
         (LineHighlightKind::None, true) => Some(theme.selected_bg),
         (LineHighlightKind::None, false) => None,
-    }
+    };
+    LineDecoration::new(background)
 }
 
 /// Inputs for rendering one pane line (the left or right column of one display
@@ -816,7 +892,7 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
     };
     let prefix = format!("{line_number_text}\u{2502} ");
     let prefix_width = display_width(&prefix);
-    let tint_background = tint_for(line_highlight_kind, focused);
+    let tint_background = tint_for(line_highlight_kind, focused).background;
 
     if pane_width <= prefix_width {
         return vec![Span::styled(
@@ -839,42 +915,19 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
         content_width,
         tint_background,
     );
-    if let Some(ranges) = emphasis {
-        let emphasis_bg = match line_highlight_kind {
-            LineHighlightKind::Deleted => Some(ui_theme().diff.del_emphasis),
-            LineHighlightKind::Added => Some(ui_theme().diff.add_emphasis),
-            LineHighlightKind::None => None,
-        };
-        if let Some(bg) = emphasis_bg {
-            // Emphasis coords are char offsets on the full normalized line;
-            // map each range through the (column-based) window into char
-            // offsets over the sliced window text, then emphasize all ranges.
-            let visible: Vec<(usize, usize)> = ranges
-                .iter()
-                .filter_map(|range| {
-                    emphasis_char_range_in_window(
-                        &content_text,
-                        *range,
-                        horizontal_offset,
-                        content_width,
-                        &padded_visible_content,
-                    )
-                })
-                .collect();
-            if !visible.is_empty() {
-                content_spans = apply_range_emphasis(content_spans, &visible, |style| style.bg(bg));
-            }
-        }
-    }
-    content_spans = apply_range_emphasis(
-        content_spans,
-        &match_ranges(&padded_visible_content, search_query),
-        |style| {
-            style
-                .bg(ui_theme().search.match_bg)
-                .fg(ui_theme().search.match_fg)
-        },
+    let mut decorations = DecorationSet::new();
+    push_emphasis_decorations(
+        &mut decorations,
+        emphasis,
+        line_highlight_kind,
+        &content_text,
+        horizontal_offset,
+        content_width,
+        &padded_visible_content,
     );
+    push_search_decorations(&mut decorations, &padded_visible_content, search_query);
+    decorations.finalize();
+    content_spans = compose_spans(content_spans, &decorations);
 
     let mut spans = vec![Span::styled(
         prefix,
@@ -1152,7 +1205,7 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
     let marker_text = format!("{marker} ");
     let prefix = format!("{numbers}{marker_text}");
     let prefix_width = display_width(&prefix);
-    let tint_background = tint_for(highlight_kind, focused);
+    let tint_background = tint_for(highlight_kind, focused).background;
 
     if layout.left_pane_width <= prefix_width {
         return vec![Span::styled(
@@ -1186,32 +1239,21 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
             .map(|ranges| (ranges, ui_theme().diff.add_emphasis)),
         UnifiedRowKind::Context | UnifiedRowKind::Changed => None,
     });
+    let mut decorations = DecorationSet::new();
     if let Some((ranges, bg)) = emphasis {
-        let visible: Vec<(usize, usize)> = ranges
-            .iter()
-            .filter_map(|range| {
-                emphasis_char_range_in_window(
-                    &content_text,
-                    *range,
-                    horizontal_offset,
-                    content_width,
-                    &padded_visible_content,
-                )
-            })
-            .collect();
-        if !visible.is_empty() {
-            content_spans = apply_range_emphasis(content_spans, &visible, |style| style.bg(bg));
-        }
+        push_window_emphasis(
+            &mut decorations,
+            ranges,
+            bg,
+            &content_text,
+            horizontal_offset,
+            content_width,
+            &padded_visible_content,
+        );
     }
-    content_spans = apply_range_emphasis(
-        content_spans,
-        &match_ranges(&padded_visible_content, search_query),
-        |style| {
-            style
-                .bg(ui_theme().search.match_bg)
-                .fg(ui_theme().search.match_fg)
-        },
-    );
+    push_search_decorations(&mut decorations, &padded_visible_content, search_query);
+    decorations.finalize();
+    content_spans = compose_spans(content_spans, &decorations);
 
     let marker_style = match highlight_kind {
         LineHighlightKind::Deleted => base_style(tint_background).fg(ui_theme().status.deleted),
