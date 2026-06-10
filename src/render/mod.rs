@@ -9,11 +9,19 @@
 //! (side-by-side or unified, with the tree sidebar), the log panel, and the
 //! footer.
 
+mod layout;
 mod theme;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+// Re-export the layout geometry types and clamped-offset newtypes so existing
+// `render::FrameLayout` / `render::TreeWidth` / `render::SplitPercent` import
+// paths (notably from `app.rs`) resolve unchanged after the extraction.
+pub(crate) use layout::{
+    FrameLayout, SPLIT_PERCENT_MAX, SPLIT_PERCENT_MIN, SplitPercent, TREE_WIDTH_MAX,
+    TREE_WIDTH_MIN, TreeWidth,
+};
 pub(crate) use theme::adjust_color;
 use theme::ui_theme;
 
@@ -55,63 +63,6 @@ const MIN_BODY_LINE_COUNT: usize = 3;
 const PANE_SEPARATOR: &str = " | ";
 const TREE_SEPARATOR: &str = "│";
 const TREE_MIN_COLUMNS: usize = 80;
-pub(crate) const TREE_WIDTH_DEFAULT: usize = 30;
-pub(crate) const TREE_WIDTH_MIN: usize = 16;
-pub(crate) const TREE_WIDTH_MAX: usize = 60;
-pub(crate) const SPLIT_PERCENT_DEFAULT: usize = 50;
-pub(crate) const SPLIT_PERCENT_MIN: usize = 20;
-pub(crate) const SPLIT_PERCENT_MAX: usize = 80;
-
-/// File-tree sidebar width, clamped to `[TREE_WIDTH_MIN, TREE_WIDTH_MAX]` on
-/// construction so a stored width is in range by type, not by re-clamping.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TreeWidth(usize);
-
-impl TreeWidth {
-    pub(crate) fn new(value: usize) -> Self {
-        Self(value.clamp(TREE_WIDTH_MIN, TREE_WIDTH_MAX))
-    }
-
-    pub(crate) fn get(self) -> usize {
-        self.0
-    }
-
-    pub(crate) fn adjusted(self, delta: isize) -> Self {
-        Self::new((self.0 as isize + delta).max(0) as usize)
-    }
-}
-
-impl Default for TreeWidth {
-    fn default() -> Self {
-        Self(TREE_WIDTH_DEFAULT)
-    }
-}
-
-/// Side-by-side split percentage, clamped to `[SPLIT_PERCENT_MIN,
-/// SPLIT_PERCENT_MAX]` on construction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SplitPercent(usize);
-
-impl SplitPercent {
-    pub(crate) fn new(value: usize) -> Self {
-        Self(value.clamp(SPLIT_PERCENT_MIN, SPLIT_PERCENT_MAX))
-    }
-
-    pub(crate) fn get(self) -> usize {
-        self.0
-    }
-
-    pub(crate) fn adjusted(self, delta: isize) -> Self {
-        Self::new((self.0 as isize + delta).max(0) as usize)
-    }
-}
-
-impl Default for SplitPercent {
-    fn default() -> Self {
-        Self(SPLIT_PERCENT_DEFAULT)
-    }
-}
-
 const DARK_THEME_CANDIDATES: &[&str] = &[
     "base16-ocean.dark",
     "base16-eighties.dark",
@@ -148,25 +99,6 @@ pub(crate) static THEME: LazyLock<Theme> = LazyLock::new(|| {
         .or_else(|| THEME_SET.themes.values().next().cloned())
         .expect("syntect should always provide at least one default theme")
 });
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FrameLayout {
-    pub(crate) columns: usize,
-    pub(crate) tree_width: usize,
-    pub(crate) body_line_count: usize,
-    pub(crate) separator: &'static str,
-    pub(crate) left_pane_width: usize,
-    pub(crate) right_pane_width: usize,
-    pub(crate) left_content_width: usize,
-    pub(crate) right_content_width: usize,
-    pub(crate) line_number_width: usize,
-    pub(crate) body_start_row: usize,
-    pub(crate) body_end_row: usize,
-    pub(crate) left_pane_start_column: usize,
-    pub(crate) left_pane_end_column: usize,
-    pub(crate) right_pane_start_column: usize,
-    pub(crate) right_pane_end_column: usize,
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct RenderFrameOutput {
