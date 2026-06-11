@@ -973,7 +973,7 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
     let content_width = pane_width - prefix_width;
     let content_text = line_value.map(normalize_content).unwrap_or_default();
     let visible_content = slice_columns(&content_text, horizontal_offset, content_width);
-    let padded_visible_content = pad_to_width(visible_content, content_width);
+    let padded_visible_content = pad_to_width(visible_content.clone(), content_width);
 
     let mut content_spans = highlighted_window_spans(
         highlight,
@@ -994,9 +994,11 @@ fn format_pane_line(input: &PaneLineInput<'_>) -> Vec<Span<'static>> {
         content_width,
         &padded_visible_content,
     );
+    // Match against the UNPADDED window so a greedy/whitespace query (e.g. `\s`,
+    // `.*`, `x*`) can't paint the search highlight onto trailing pad cells.
     push_search_decorations(
         &mut decorations,
-        &padded_visible_content,
+        &visible_content,
         search_matcher,
         is_current_match,
     );
@@ -1293,7 +1295,7 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
     let content_width = layout.left_pane_width - prefix_width;
     let content_text = content.map(normalize_content).unwrap_or_default();
     let visible_content = slice_columns(&content_text, horizontal_offset, content_width);
-    let padded_visible_content = pad_to_width(visible_content, content_width);
+    let padded_visible_content = pad_to_width(visible_content.clone(), content_width);
 
     let mut content_spans = highlighted_window_spans(
         &highlight,
@@ -1327,9 +1329,11 @@ fn format_unified_line(input: &UnifiedLineInput<'_>) -> Vec<Span<'static>> {
             &padded_visible_content,
         );
     }
+    // Match against the UNPADDED window so a greedy/whitespace query (e.g. `\s`,
+    // `.*`, `x*`) can't paint the search highlight onto trailing pad cells.
     push_search_decorations(
         &mut decorations,
-        &padded_visible_content,
+        &visible_content,
         search_matcher,
         is_current_match,
     );
