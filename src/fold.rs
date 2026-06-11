@@ -7,7 +7,6 @@
 //! `raw_line_at`), so search and hunk navigation stay correct under folding.
 
 use std::collections::HashSet;
-use std::ops::Range;
 
 use rangemap::RangeMap;
 
@@ -28,29 +27,13 @@ pub(crate) enum BodyRow {
     Fold { first: usize, hidden: usize },
 }
 
-/// Half-open overlap predicate: do (non-empty) ranges `a` and `b` cross?
-///
-/// True iff they share at least one element. Touching at a shared boundary
-/// (`0..3` and `3..6`) does **not** straddle, matching the half-open `Range`
-/// convention used throughout the fold coordinate space. This is the hit-test
-/// used to decide whether a requested visible range crosses a collapsed fold
-/// (e.g. expand-fold under a click).
-///
-/// Exposed for the forthcoming expand-fold hit-test / coordinate-newtype work;
-/// already used internally by [`FoldIndex::fold_straddling`].
-#[allow(dead_code)]
-pub(crate) fn straddles(a: Range<usize>, b: Range<usize>) -> bool {
-    a.start < b.end && b.start < a.end
-}
-
 /// O(log n) raw-line ↔ display-row mapping for a built [`BodyRow`] slice.
 ///
 /// Each body row covers a contiguous span of raw lines: a [`BodyRow::Line`]
 /// covers exactly one, a [`BodyRow::Fold`] covers its whole collapsed block.
 /// Both `raw → display` and `display → raw` are stored as [`RangeMap`]s keyed
-/// on the half-open raw / display spans, so coordinate lookups and fold
-/// overlap ("does this visible range straddle a collapsed block?") are
-/// logarithmic rather than a linear walk of the slice.
+/// on the half-open raw / display spans, so coordinate lookups are logarithmic
+/// rather than a linear walk of the slice.
 ///
 /// The map is built once from the slice (O(n), the slice already cost that to
 /// produce) and then answers any number of queries in O(log n) — the win is in
@@ -60,10 +43,6 @@ pub(crate) struct FoldIndex {
     raw_to_display: RangeMap<usize, (usize, usize)>,
     /// `display row -> (first raw line, raw span len)`.
     display_to_raw: RangeMap<usize, (usize, usize)>,
-    /// Raw-line spans that are collapsed into a fold marker. Read by the
-    /// straddle / block-bounds queries below (exposed for future callers).
-    #[allow(dead_code)]
-    folds: RangeMap<usize, ()>,
     /// Total raw lines covered (for clamping past-the-end queries).
     raw_len: usize,
     /// Total display rows (for clamping past-the-end queries).
@@ -74,7 +53,6 @@ impl FoldIndex {
     pub(crate) fn new(rows: &[BodyRow]) -> Self {
         let mut raw_to_display = RangeMap::new();
         let mut display_to_raw = RangeMap::new();
-        let mut folds = RangeMap::new();
         let mut next_raw = 0usize;
 
         for (display_index, row) in rows.iter().enumerate() {
@@ -83,18 +61,14 @@ impl FoldIndex {
                 BodyRow::Fold { hidden, .. } => (next_raw, *hidden),
             };
             let raw_range = first_raw..first_raw + span;
-            raw_to_display.insert(raw_range.clone(), (display_index, first_raw));
+            raw_to_display.insert(raw_range, (display_index, first_raw));
             display_to_raw.insert(display_index..display_index + 1, (first_raw, span));
-            if matches!(row, BodyRow::Fold { .. }) {
-                folds.insert(raw_range, ());
-            }
             next_raw = first_raw + span;
         }
 
         Self {
             raw_to_display,
             display_to_raw,
-            folds,
             raw_len: next_raw,
             display_len: rows.len(),
         }
@@ -120,38 +94,6 @@ impl FoldIndex {
         // one past the end of the covered region.
         RawLine::new(self.raw_len)
     }
-
-    /// The collapsed block a `visible` raw range straddles, if any.
-    ///
-    /// Returns the **whole** collapsed block's bounds (never a slice of it), so
-    /// callers expanding a partially-visible fold snap to the full block. If
-    /// the range crosses more than one fold, the first (lowest) is returned.
-    ///
-    /// Exposed for the forthcoming expand-fold hit-test work (no in-tree caller
-    /// yet); covered by tests.
-    #[allow(dead_code)]
-    pub(crate) fn fold_straddling(&self, visible: Range<usize>) -> Option<Range<usize>> {
-        self.folds
-            .overlapping(&visible)
-            .map(|(block, ())| block.clone())
-            .find(|block| straddles(visible.clone(), block.clone()))
-    }
-}
-
-/// Bounds of the whole collapsed block containing `raw_line`, if it is hidden.
-///
-/// Used when partially expanding a fold: invalidation must snap to the entire
-/// collapsed block (`min(start, visible_start)..max(end, visible_end)`), never
-/// slice the middle out. Returns `None` for a visible (non-collapsed) line.
-///
-/// Exposed for the forthcoming partial-fold invalidation work (no in-tree
-/// caller yet); covered by tests.
-#[allow(dead_code)]
-pub(crate) fn fold_block_bounds(rows: &[BodyRow], raw_line: usize) -> Option<Range<usize>> {
-    FoldIndex::new(rows)
-        .folds
-        .get_key_value(&raw_line)
-        .map(|(block, ())| block.clone())
 }
 
 fn is_changed_row(file: &DiffFileView, view_mode: ViewMode, row: usize) -> bool {
@@ -247,10 +189,7 @@ pub(crate) fn raw_line_at(rows: &[BodyRow], display_row: DisplayRow) -> RawLine 
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use super::{
-        BodyRow, FoldIndex, build_display_rows, display_row_for_line, fold_block_bounds,
-        raw_line_at, straddles,
-    };
+    use super::{BodyRow, FoldIndex, build_display_rows, display_row_for_line, raw_line_at};
     use crate::coords::{DisplayRow, RawLine};
     use crate::model::{DiffFileDescriptor, DiffFileView, FileContentSource, ViewMode};
 
@@ -411,59 +350,5 @@ mod tests {
             index.raw_line_at(DisplayRow::new(999)),
             raw_line_at(&rows, DisplayRow::new(999))
         );
-    }
-
-    #[test]
-    fn straddle_predicate_matches_half_open_overlap() {
-        // Touching at a shared boundary does not overlap (half-open ranges).
-        assert!(!straddles(0..3, 3..6));
-        assert!(!straddles(3..6, 0..3));
-        // Genuine overlap in either direction straddles.
-        assert!(straddles(0..4, 3..6));
-        assert!(straddles(3..6, 0..4));
-        // Containment straddles.
-        assert!(straddles(2..3, 0..10));
-        assert!(straddles(0..10, 2..3));
-        // Disjoint ranges do not straddle.
-        assert!(!straddles(0..3, 5..8));
-        assert!(!straddles(5..8, 0..3));
-    }
-
-    #[test]
-    fn fold_index_reports_collapsed_block_a_visible_range_straddles() {
-        // Change at 10 of 30: leading fold covers raw 0..7, trailing fold 14..30.
-        let file = file_with_change_at(10, 30);
-        let rows = build_display_rows(&file, ViewMode::SideBySide, true, &HashSet::new());
-        let index = FoldIndex::new(&rows);
-
-        // A visible raw range crossing the leading fold reports it.
-        assert_eq!(index.fold_straddling(5..9), Some(0..7));
-        // A range fully inside the visible region straddles no fold.
-        assert_eq!(index.fold_straddling(8..12), None);
-        // Touching the trailing fold's start boundary does not straddle.
-        assert_eq!(index.fold_straddling(10..14), None);
-        // Crossing into the trailing fold reports it.
-        assert_eq!(index.fold_straddling(13..16), Some(14..30));
-    }
-
-    #[test]
-    fn partial_expansion_snaps_to_whole_collapsed_block() {
-        // The leading fold collapses the WHOLE run 0..7. Expanding it must
-        // invalidate the whole block's bounds, never a slice of the middle.
-        let file = file_with_change_at(10, 30);
-        let rows = build_display_rows(&file, ViewMode::SideBySide, true, &HashSet::new());
-
-        // The block bounds for any raw line inside the leading fold are 0..7.
-        for raw in 0..7 {
-            assert_eq!(fold_block_bounds(&rows, raw), Some(0..7), "raw {raw}");
-        }
-        // A visible line is not part of any collapsed block.
-        assert_eq!(fold_block_bounds(&rows, 10), None);
-
-        // Snapping a partial slice (3..5) against the block widens to 0..7,
-        // i.e. min(start, block.start)..max(end, block.end).
-        let block = fold_block_bounds(&rows, 4).expect("inside fold");
-        let snapped = (3.min(block.start))..(5.max(block.end));
-        assert_eq!(snapped, 0..7);
     }
 }
