@@ -240,7 +240,7 @@ Key binding config:
 - Default filesystem locations: `~/.config/scry/config.toml` or `$XDG_CONFIG_HOME/scry/config.toml`
 - `--config <path>` to load specific config file
 - `--no-config` to ignore config files
-- Supported actions: `quit`, `previous_file`, `next_file`, `scroll_up`, `scroll_down`, `page_up`, `page_down`, `top`, `bottom`, `search`, `next_match`, `previous_match`, `next_hunk`, `previous_hunk`, `toggle_reviewed`, `refresh`, `toggle_view`, `toggle_tree`, `toggle_folds`, `open_editor`, `copy_path`, `goto_file`, `help`, `expand_fold`, `tree_narrower`, `tree_wider`, `split_left`, `split_right`, `toggle_log`, `add_note`, `export_notes`, `browse_commits`, `scope_back`
+- Supported actions: `quit`, `previous_file`, `next_file`, `scroll_up`, `scroll_down`, `page_up`, `page_down`, `top`, `bottom`, `search`, `next_match`, `previous_match`, `next_hunk`, `previous_hunk`, `toggle_reviewed`, `refresh`, `toggle_view`, `toggle_tree`, `toggle_folds`, `open_editor`, `copy_path`, `goto_file`, `help`, `expand_fold`, `tree_narrower`, `tree_wider`, `split_left`, `split_right`, `toggle_log`, `add_note`, `export_notes`, `browse_commits`, `scope_back`, `clear_search` (no default key — `Esc` clears search in normal mode regardless)
 - Key names: printable characters (`"j"`, including a literal `"-"`), arrows (`"left"`), `"tab"` / `"backtab"`, paging keys (`"pageup"`), modifiers (`"ctrl-u"`, `"alt-j"`)
 - Entries under `[keybindings]` replace that action's defaults; omitted actions keep default bindings
 - An action can bind multiple keys via an array (`next_file = ["l", "right", "tab"]`); `"none"` or `[]` unbinds it

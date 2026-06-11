@@ -50,6 +50,7 @@ pub(crate) enum Action {
     ExportNotes,
     BrowseCommits,
     ScopeBack,
+    ClearSearch,
 }
 
 /// One row of the single source of truth for keybindable actions: the
@@ -65,9 +66,8 @@ pub(crate) struct ActionMeta {
     pub(crate) name: &'static str,
     /// Default key binding(s), in priority order (first is the primary label).
     pub(crate) default_keys: &'static [&'static str],
-    /// Help text shown in the help overlay. Consumed by the help-rendering
-    /// items that build on this table; only the tests read it today.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Help text shown in the help overlay (`render::help_lines` reads it via
+    /// [`Action::meta`] for single-action rows).
     pub(crate) help: &'static str,
 }
 
@@ -113,12 +113,12 @@ impl Action {
             Action::ExportNotes => 30,
             Action::BrowseCommits => 31,
             Action::ScopeBack => 32,
+            Action::ClearSearch => 33,
         }
     }
 
-    /// The metadata row for this action. Reserved for table-driven help and
-    /// label rendering; only the tests use it today.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The metadata row for this action. Drives table-based help rendering
+    /// (`render::help_lines`).
     pub(crate) fn meta(self) -> &'static ActionMeta {
         &ACTIONS[self.meta_index()]
     }
@@ -328,6 +328,14 @@ pub(crate) const ACTIONS: &[ActionMeta] = &[
         name: "scope_back",
         default_keys: &["backspace", "-"],
         help: "back to the previous scope",
+    },
+    ActionMeta {
+        action: Action::ClearSearch,
+        name: "clear_search",
+        // Esc already clears the search in normal mode; this exposes the same
+        // action for users who want to bind an additional key. No default.
+        default_keys: &[],
+        help: "clear the active search",
     },
 ];
 

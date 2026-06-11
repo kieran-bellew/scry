@@ -324,8 +324,16 @@ fn search_match_summary(files: &[DiffFileView], matcher: Option<&SearchMatcher>)
 
 /// Grouped keymap for the help overlay, rendered in place of the diff body.
 pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'static>> {
-    let label = |action: Action| keybindings.primary_label_for_action(action);
     let pair = |left: Action, right: Action| action_pair_label(keybindings, left, right);
+    // Single-action rows take their description straight from the action's
+    // `ACTIONS` row (the single source of truth); paired rows combine two
+    // actions, so their label and joined description stay inline here.
+    let one = |action: Action| {
+        (
+            keybindings.primary_label_for_action(action),
+            action.meta().help,
+        )
+    };
 
     let groups: Vec<(&str, Vec<(String, &str)>)> = vec![
         (
@@ -345,18 +353,15 @@ pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'s
                     pair(Action::NextHunk, Action::PreviousHunk),
                     "next / previous hunk",
                 ),
-                (label(Action::GotoFile), "fuzzy go-to-file"),
-                (
-                    label(Action::BrowseCommits),
-                    "browse commits in the comparison range",
-                ),
-                (label(Action::ScopeBack), "back to the previous scope"),
+                one(Action::GotoFile),
+                one(Action::BrowseCommits),
+                one(Action::ScopeBack),
             ],
         ),
         (
             "SEARCH",
             vec![
-                (label(Action::Search), "search in diff"),
+                one(Action::Search),
                 (
                     pair(Action::NextMatch, Action::PreviousMatch),
                     "next / previous match",
@@ -366,30 +371,24 @@ pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'s
         (
             "REVIEW",
             vec![
-                (
-                    label(Action::ToggleReviewed),
-                    "toggle reviewed (advances to next unreviewed)",
-                ),
-                (
-                    label(Action::OpenEditor),
-                    "open file in editor at visible line",
-                ),
-                (label(Action::CopyPath), "copy file path"),
-                (label(Action::Refresh), "refresh the diff"),
+                one(Action::ToggleReviewed),
+                one(Action::OpenEditor),
+                one(Action::CopyPath),
+                one(Action::Refresh),
             ],
         ),
         (
             "VIEW",
             vec![
-                (label(Action::ToggleView), "side-by-side / unified"),
-                (label(Action::ToggleTree), "file tree sidebar"),
-                (label(Action::ToggleFolds), "fold unchanged regions"),
-                (label(Action::ExpandFold), "expand first visible fold"),
-                (label(Action::ToggleLog), "event log panel"),
+                one(Action::ToggleView),
+                one(Action::ToggleTree),
+                one(Action::ToggleFolds),
+                one(Action::ExpandFold),
+                one(Action::ToggleLog),
                 (pair(Action::TreeNarrower, Action::TreeWider), "tree width"),
                 (pair(Action::SplitLeft, Action::SplitRight), "pane split"),
-                (label(Action::Help), "close this help"),
-                (label(Action::Quit), "quit"),
+                one(Action::Help),
+                one(Action::Quit),
             ],
         ),
     ];

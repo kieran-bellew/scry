@@ -1478,6 +1478,10 @@ impl AppState {
             Action::ExportNotes => Effect::ExportNotes,
             Action::BrowseCommits => Effect::BrowseCommits,
             Action::ScopeBack => Effect::ScopeBack,
+            Action::ClearSearch => {
+                self.clear_search();
+                Effect::None
+            }
         }
     }
 }
@@ -2076,8 +2080,8 @@ pub(crate) fn handle_keypress(
         return effect;
     }
 
-    // Normal-mode Esc clears an applied search (query, matches, indicator).
-    // TODO(B1): expose as bindable clear_search action.
+    // Normal-mode Esc clears an applied search (query, matches, indicator);
+    // the same is also available as the bindable `clear_search` action.
     if matches!(key.code, KeyCode::Esc) && app.clear_search() {
         return Effect::None;
     }
