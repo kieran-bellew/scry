@@ -1,10 +1,40 @@
 //! File-tree sidebar rows and fuzzy go-to-file matching.
 //!
 //! Builds the directory-grouped sidebar ([`TreeRow`]s, collapsible) and the
-//! fzf-style subsequence filter used by go-to-file, plus the scroll math that
+//! nucleo-scored fuzzy filter used by go-to-file, plus the scroll math that
 //! keeps the current selection visible.
+//!
+//! Go-to-file matching uses [`nucleo_matcher`] (helix's MIT fuzzy matcher) for
+//! relevance ranking: a prefix or word-boundary match outranks a scattered
+//! deep-path match, and consecutive runs beat gaps. When a filter is active the
+//! sidebar renders the matches as a single flat, score-ranked list (no
+//! directory grouping) so ranking is not interleaved by directory headers; when
+//! the filter is empty the normal grouped tree is shown.
+
+use std::cell::RefCell;
+
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::model::DiffFileView;
+
+thread_local! {
+    /// Reused matcher + scratch buffers. `nucleo_matcher::Matcher` owns sizable
+    /// scratch allocations and is meant to be reused across matches, so we keep
+    /// one per thread rather than allocating per query. Path-aware bonuses
+    /// (`/` and `:` as boundaries) are enabled via `Config::match_paths`.
+    static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT.match_paths()));
+}
+
+/// One go-to-file match: the file's index plus the haystack char positions that
+/// matched the query, in ascending order. `indices` is empty for an empty
+/// filter (every file matches, nothing to highlight).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FileMatch {
+    pub(crate) file_index: usize,
+    /// Char (not byte) offsets into the file's display path that matched.
+    pub(crate) indices: Vec<u32>,
+}
 
 /// One display row of the file tree sidebar. Directory rows are headers for
 /// the consecutive run of files sharing that parent directory (git emits
@@ -29,33 +59,124 @@ pub(crate) fn file_name(path: &str) -> &str {
     }
 }
 
-/// Case-insensitive subsequence match (fzf-style): every char of `needle`
-/// appears in `haystack` in order.
-pub(crate) fn fuzzy_matches(haystack: &str, needle: &str) -> bool {
-    let mut haystack_chars = haystack.chars().flat_map(char::to_lowercase);
-    needle
-        .chars()
-        .flat_map(char::to_lowercase)
-        .all(|needle_char| haystack_chars.any(|haystack_char| haystack_char == needle_char))
+/// Nucleo fuzzy-score `needle` against `haystack`, returning the relevance
+/// score (higher is better) and the haystack char offsets that matched.
+/// `None` when the needle is not a fuzzy subsequence of the haystack.
+///
+/// Smart case: a lowercase query is case-insensitive; an uppercased char in the
+/// query forces a case-sensitive match for that char. A blank needle is treated
+/// as "no constraint" — it matches with score 0 and no indices, so the caller
+/// keeps every file.
+pub(crate) fn fuzzy_match(haystack: &str, needle: &str) -> Option<(u16, Vec<u32>)> {
+    let atom = Atom::new(
+        needle,
+        CaseMatching::Smart,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+        // Don't pre-split on whitespace: a go-to-file query is a single path
+        // fragment, so spaces (rare) are matched literally rather than treated
+        // as separate atoms whose indices we'd have to merge.
+        false,
+    );
+    if atom.needle_text().is_empty() {
+        return Some((0, Vec::new()));
+    }
+
+    MATCHER.with_borrow_mut(|matcher| {
+        let mut haystack_buf = Vec::new();
+        let haystack_utf32 = Utf32Str::new(haystack, &mut haystack_buf);
+        let mut indices = Vec::new();
+        atom.indices(haystack_utf32, matcher, &mut indices)
+            .map(|score| {
+                indices.sort_unstable();
+                indices.dedup();
+                (score, indices)
+            })
+    })
 }
 
-/// Indexes of files whose path fuzzy-matches the filter, in diff order.
-pub(crate) fn filtered_file_indexes(files: &[DiffFileView], filter: &str) -> Vec<usize> {
-    files
+/// Go-to-file matches ranked by relevance: highest nucleo score first, then —
+/// for stable, deterministic ordering on ties — shortest display path, then
+/// original diff order. An empty filter returns every file in diff order
+/// (score 0, no indices).
+pub(crate) fn filtered_file_matches(files: &[DiffFileView], filter: &str) -> Vec<FileMatch> {
+    // Empty filter: every file in diff order, no scoring/reordering. Diff order
+    // is what the directory-grouped tree relies on (git emits paths lexically,
+    // so consecutive parents group cleanly).
+    if filter.is_empty() {
+        return (0..files.len())
+            .map(|file_index| FileMatch {
+                file_index,
+                indices: Vec::new(),
+            })
+            .collect();
+    }
+
+    let mut scored: Vec<(u16, usize, FileMatch)> = files
         .iter()
         .enumerate()
-        .filter(|(_, file)| fuzzy_matches(&file.descriptor.display_path, filter))
-        .map(|(index, _)| index)
+        .filter_map(|(index, file)| {
+            let path = &file.descriptor.display_path;
+            fuzzy_match(path, filter).map(|(score, indices)| {
+                (
+                    score,
+                    path.chars().count(),
+                    FileMatch {
+                        file_index: index,
+                        indices,
+                    },
+                )
+            })
+        })
+        .collect();
+
+    // Descending score; ascending path length then original index as a stable
+    // tie-break. `sort_by` is stable, so equal keys keep diff order.
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.file_index.cmp(&b.2.file_index))
+    });
+
+    scored.into_iter().map(|(_, _, m)| m).collect()
+}
+
+/// Indexes of files whose path fuzzy-matches the filter, ranked by score (see
+/// [`filtered_file_matches`]). The go-to-file overlay indexes its `selected`
+/// cursor into this list, so the order must match the rendered flat tree.
+pub(crate) fn filtered_file_indexes(files: &[DiffFileView], filter: &str) -> Vec<usize> {
+    filtered_file_matches(files, filter)
+        .into_iter()
+        .map(|m| m.file_index)
         .collect()
 }
 
-/// Like build_tree_rows_filtered, but files under a collapsed directory are
-/// hidden (the directory header row remains as the toggle target).
+/// Build the sidebar rows.
+///
+/// - **Filter inactive** (empty): the normal directory-grouped tree. Files are
+///   grouped under a [`TreeRow::Directory`] header for each consecutive run of
+///   files sharing a parent; a collapsed directory hides its files but keeps
+///   the header as the toggle target.
+/// - **Filter active** (go-to-file): a single flat, score-ranked list of
+///   [`TreeRow::File`] rows (no directory headers). Score ranking interleaves
+///   directories, so grouping would be misleading; the flat order matches
+///   [`filtered_file_indexes`] exactly, so the overlay's `selected` cursor maps
+///   straight onto a tree row via [`tree_row_for_file`]. `collapsed_dirs` is
+///   ignored while filtering — there are no headers to collapse.
 pub(crate) fn build_tree_rows_collapsed(
     files: &[DiffFileView],
     filter: &str,
     collapsed_dirs: &std::collections::HashSet<String>,
 ) -> Vec<TreeRow> {
+    // Active filter: flat, score-ranked file list, no directory grouping.
+    if !filter.is_empty() {
+        return filtered_file_indexes(files, filter)
+            .into_iter()
+            .map(|file_index| TreeRow::File { file_index })
+            .collect();
+    }
+
+    // Inactive filter: directory-grouped tree.
     let mut rows = Vec::new();
     let mut previous_parent: Option<String> = None;
 
@@ -103,7 +224,10 @@ pub(crate) fn tree_scroll_for_selection(
 mod tests {
     use std::collections::HashSet;
 
-    use super::{TreeRow, tree_row_for_file, tree_scroll_for_selection};
+    use super::{
+        TreeRow, filtered_file_indexes, filtered_file_matches, fuzzy_match, tree_row_for_file,
+        tree_scroll_for_selection,
+    };
 
     fn build_tree_rows_filtered(
         files: &[crate::model::DiffFileView],
@@ -180,15 +304,94 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_matches_subsequences_case_insensitively() {
-        assert!(super::fuzzy_matches("src/app/Module.ts", "samt"));
-        assert!(super::fuzzy_matches("src/app/Module.ts", "module"));
-        assert!(!super::fuzzy_matches("src/app/Module.ts", "xyz"));
-        assert!(super::fuzzy_matches("anything", ""));
+    fn fuzzy_match_accepts_subsequences_and_rejects_non_matches() {
+        assert!(fuzzy_match("src/app/Module.ts", "samt").is_some());
+        assert!(fuzzy_match("src/app/Module.ts", "module").is_some());
+        assert!(fuzzy_match("src/app/Module.ts", "xyz").is_none());
+        // Blank needle is "no constraint": matches with no highlighted indices.
+        assert_eq!(fuzzy_match("anything", ""), Some((0, Vec::new())));
     }
 
     #[test]
-    fn filtered_tree_only_contains_matching_files() {
+    fn fuzzy_match_returns_matched_char_indices() {
+        // "Mod" matches the M, o, d of "Module" at the tail of the path.
+        let path = "src/app/Module.ts";
+        let (_score, indices) = fuzzy_match(path, "Mod").expect("should match");
+        let chars: Vec<char> = path.chars().collect();
+        let matched: String = indices.iter().map(|&i| chars[i as usize]).collect();
+        assert_eq!(matched, "Mod");
+    }
+
+    #[test]
+    fn ranking_prefers_prefix_over_deep_path_match() {
+        // Both contain the subsequence "app", but the prefix/word-boundary hit
+        // in "app/main.rs" must outrank the scattered deep-path match.
+        let files = vec![
+            file_view("src/components/widgets/snapshot/processor.rs"),
+            file_view("app/main.rs"),
+        ];
+
+        let ranked = filtered_file_indexes(&files, "app");
+
+        assert_eq!(
+            ranked.first().copied(),
+            Some(1),
+            "prefix match should rank first"
+        );
+    }
+
+    #[test]
+    fn ranking_prefers_consecutive_run_over_scattered() {
+        // "model" is a consecutive run in model.rs; in m.o.d.e.l it is scattered.
+        let files = vec![
+            file_view("src/m/o/d/e/l/something.rs"),
+            file_view("src/model.rs"),
+        ];
+
+        let ranked = filtered_file_indexes(&files, "model");
+
+        assert_eq!(
+            ranked.first().copied(),
+            Some(1),
+            "consecutive run should rank above scattered match"
+        );
+    }
+
+    #[test]
+    fn smart_case_uppercase_query_is_case_sensitive() {
+        // Lowercase query matches both casings (smart-case ignores case).
+        assert!(fuzzy_match("src/Module.ts", "module").is_some());
+        assert!(fuzzy_match("src/module.ts", "module").is_some());
+        // An uppercase char forces a case-sensitive match for that char.
+        assert!(fuzzy_match("src/Module.ts", "Module").is_some());
+        assert!(fuzzy_match("src/module.ts", "Module").is_none());
+    }
+
+    #[test]
+    fn filtered_matches_carry_indices_and_are_ranked() {
+        let files = vec![
+            file_view("src/alpha.rs"),
+            file_view("src/beta.rs"),
+            file_view("docs/alpha.md"),
+        ];
+
+        let matches = filtered_file_matches(&files, "alpha");
+        let indexes: Vec<usize> = matches.iter().map(|m| m.file_index).collect();
+
+        // Only the two "alpha" files, ranked; beta is excluded.
+        assert_eq!(indexes.len(), 2);
+        assert!(indexes.contains(&0) && indexes.contains(&2));
+        // Each match exposes the highlighted char positions.
+        for m in &matches {
+            assert!(
+                !m.indices.is_empty(),
+                "match must carry highlight indices: {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_filter_renders_flat_score_ranked_list_without_headers() {
         let files = vec![
             file_view("src/alpha.rs"),
             file_view("src/beta.rs"),
@@ -197,19 +400,36 @@ mod tests {
 
         let rows = build_tree_rows_filtered(&files, "alpha");
 
-        assert_eq!(
-            rows,
-            vec![
-                TreeRow::Directory {
-                    path: "src/".to_string()
-                },
-                TreeRow::File { file_index: 0 },
-                TreeRow::Directory {
-                    path: "docs/".to_string()
-                },
-                TreeRow::File { file_index: 2 },
-            ]
+        // No directory headers while filtering — a flat ranked file list.
+        assert!(
+            rows.iter().all(|r| matches!(r, TreeRow::File { .. })),
+            "filtered rows must be flat files only: {rows:?}"
         );
+        // Order matches filtered_file_indexes so the goto `selected` cursor maps
+        // straight onto a tree row.
+        let want: Vec<TreeRow> = filtered_file_indexes(&files, "alpha")
+            .into_iter()
+            .map(|file_index| TreeRow::File { file_index })
+            .collect();
+        assert_eq!(rows, want);
+    }
+
+    #[test]
+    fn flat_filtered_rows_keep_goto_selection_mapping() {
+        let files = vec![
+            file_view("src/alpha.rs"),
+            file_view("src/beta.rs"),
+            file_view("docs/alpha.md"),
+        ];
+
+        let rows = build_tree_rows_filtered(&files, "alpha");
+        let ranked = filtered_file_indexes(&files, "alpha");
+
+        // The Nth filtered match (overlay `selected`) maps to row N of the flat
+        // list — no header offset to account for.
+        for (selected, &file_index) in ranked.iter().enumerate() {
+            assert_eq!(tree_row_for_file(&rows, file_index), Some(selected));
+        }
     }
 
     #[test]
