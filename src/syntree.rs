@@ -105,11 +105,6 @@ fn spec_for_path(path: &Path) -> Option<&'static LanguageSpec> {
     Some(spec)
 }
 
-/// Whether `path`'s extension maps to a supported grammar.
-pub(crate) fn is_supported_path(path: &Path) -> bool {
-    spec_for_path(path).is_some()
-}
-
 /// Extract the code outline for `source` given its file `path`. Returns an
 /// empty vec for unsupported languages, parse failures, or files with no
 /// definitions — callers treat "no outline" uniformly.
@@ -409,14 +404,5 @@ func (s *Server) Start() {
     #[test]
     fn empty_source_yields_empty_outline() {
         assert!(extract_outline(Path::new("empty.rs"), "").is_empty());
-    }
-
-    #[test]
-    fn is_supported_path_matches_known_extensions() {
-        assert!(is_supported_path(Path::new("a.rs")));
-        assert!(is_supported_path(Path::new("a.py")));
-        assert!(is_supported_path(Path::new("a.tsx")));
-        assert!(!is_supported_path(Path::new("a.txt")));
-        assert!(!is_supported_path(Path::new("README")));
     }
 }

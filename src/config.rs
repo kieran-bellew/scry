@@ -51,6 +51,7 @@ pub(crate) enum Action {
     BrowseCommits,
     ScopeBack,
     ClearSearch,
+    ToggleOutline,
 }
 
 /// One row of the single source of truth for keybindable actions: the
@@ -114,6 +115,7 @@ impl Action {
             Action::BrowseCommits => 31,
             Action::ScopeBack => 32,
             Action::ClearSearch => 33,
+            Action::ToggleOutline => 34,
         }
     }
 
@@ -336,6 +338,12 @@ pub(crate) const ACTIONS: &[ActionMeta] = &[
         // action for users who want to bind an additional key. No default.
         default_keys: &[],
         help: "clear the active search",
+    },
+    ActionMeta {
+        action: Action::ToggleOutline,
+        name: "toggle_outline",
+        default_keys: &["O"],
+        help: "toggle the code outline (jump to a symbol)",
     },
 ];
 
