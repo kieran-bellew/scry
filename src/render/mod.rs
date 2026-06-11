@@ -531,6 +531,7 @@ fn commit_overlay_lines(
 fn outline_overlay_lines(
     items: &[OutlineItem],
     selected: usize,
+    supported: bool,
     width: usize,
     body_line_count: usize,
 ) -> Vec<Line<'static>> {
@@ -545,10 +546,15 @@ fn outline_overlay_lines(
     lines.push(Line::from(fit_line("", width)));
 
     if items.is_empty() {
-        lines.push(Line::styled(
-            fit_line("  (no symbols found for this file)", width),
-            dir_style(),
-        ));
+        let hint = if supported {
+            "  (no symbols found in this file)".to_string()
+        } else {
+            format!(
+                "  outline unavailable for this file type — supported: {}",
+                crate::syntree::OUTLINE_LANGUAGES
+            )
+        };
+        lines.push(Line::styled(fit_line(&hint, width), dir_style()));
         while lines.len() < body_line_count {
             lines.push(Line::from(fit_line("", width)));
         }
@@ -2366,10 +2372,11 @@ pub(crate) fn render_frame(
     let mut lines = render_header(app, files, ctx, &frame_ctx);
     // Separator between the header and the body/overlay.
     lines.push(horizontal_rule(layout.columns));
-    if let Some((items, selected)) = outline_overlay {
+    if let Some((items, selected, supported)) = outline_overlay {
         lines.extend(outline_overlay_lines(
             items,
             selected,
+            supported,
             layout.columns,
             layout.body_line_count,
         ));
@@ -2883,25 +2890,42 @@ mod tests {
     }
 
     #[test]
-    fn outline_overlay_width_exact_for_empty_file() {
-        // A non-source path yields no symbols; the overlay still fills the body.
+    fn outline_overlay_width_exact_and_distinguishes_empty_states() {
         let items: Vec<crate::syntree::OutlineItem> = Vec::new();
-        let width = 50;
-        let lines = super::outline_overlay_lines(&items, 0, width, 12);
-        assert_eq!(lines.len(), 12, "overlay must fill the body region exactly");
-        for line in &lines {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            assert_eq!(
-                crate::text::display_width(&text),
-                width,
-                "outline line not width-exact: {line:?}"
-            );
+        let width = 100;
+
+        // Supported language, no symbols → "no symbols" hint.
+        let supported_lines = super::outline_overlay_lines(&items, 0, true, width, 12);
+        // Unsupported file type → an "unavailable" hint that names the languages.
+        let unsupported_lines = super::outline_overlay_lines(&items, 0, false, width, 12);
+
+        for lines in [&supported_lines, &unsupported_lines] {
+            assert_eq!(lines.len(), 12, "overlay must fill the body region exactly");
+            for line in lines.iter() {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert_eq!(
+                    crate::text::display_width(&text),
+                    width,
+                    "outline line not width-exact: {line:?}"
+                );
+            }
         }
-        let joined: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect();
-        assert!(joined.contains("no symbols"), "empty hint missing");
+
+        fn joined(lines: &[super::Line<'static>]) -> String {
+            lines
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref().to_string()))
+                .collect()
+        }
+        assert!(
+            joined(&supported_lines).contains("no symbols"),
+            "supported-empty hint missing"
+        );
+        let unsupported = joined(&unsupported_lines);
+        assert!(
+            unsupported.contains("unavailable") && unsupported.contains("rust"),
+            "unsupported hint should explain the file type + list languages"
+        );
     }
 
     #[test]

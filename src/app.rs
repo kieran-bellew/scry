@@ -77,6 +77,9 @@ pub(crate) enum CommitListItem {
 pub(crate) struct OutlineOverlayState {
     pub(crate) items: Vec<crate::syntree::OutlineItem>,
     pub(crate) selected: usize,
+    /// Whether the current file's language is supported (vs an unsupported file
+    /// type) — drives which empty-state hint the overlay shows.
+    pub(crate) supported: bool,
 }
 
 /// Selection state of the commit-browsing overlay.
@@ -658,10 +661,18 @@ impl AppState {
         }
         let file = &files[self.file_index];
         let items = outline_items_for_file(file);
+        let supported =
+            file.descriptor.head_path.as_deref().is_some_and(|path| {
+                crate::syntree::outline_supports_path(std::path::Path::new(path))
+            });
         // Start the selection on the symbol at or just before the current
         // viewport line, so opening the outline lands near where you are.
         let selected = self.outline_selection_near_viewport(files, &items);
-        self.modal = Modal::Outline(OutlineOverlayState { items, selected });
+        self.modal = Modal::Outline(OutlineOverlayState {
+            items,
+            selected,
+            supported,
+        });
     }
 
     /// The index of the outline symbol at or just before the line currently at
@@ -691,9 +702,15 @@ impl AppState {
     }
 
     /// Outline overlay items and selected index, for rendering.
-    pub(crate) fn outline_overlay_view(&self) -> Option<(&[crate::syntree::OutlineItem], usize)> {
+    pub(crate) fn outline_overlay_view(
+        &self,
+    ) -> Option<(&[crate::syntree::OutlineItem], usize, bool)> {
         match &self.modal {
-            Modal::Outline(overlay) => Some((overlay.items.as_slice(), overlay.selected)),
+            Modal::Outline(overlay) => Some((
+                overlay.items.as_slice(),
+                overlay.selected,
+                overlay.supported,
+            )),
             _ => None,
         }
     }
@@ -2650,7 +2667,7 @@ mod tests {
         assert!(app.outline_overlay_view().is_none());
         app.toggle_outline_overlay(&files);
         // Extracted the two Rust definitions from the head text.
-        let (items, _) = app.outline_overlay_view().expect("overlay open");
+        let (items, _, _) = app.outline_overlay_view().expect("overlay open");
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["Point", "area"]);
 
@@ -2680,7 +2697,7 @@ mod tests {
         app.prefs.fold_unchanged = false;
 
         app.toggle_outline_overlay(&files);
-        let (items, _) = app.outline_overlay_view().expect("overlay open");
+        let (items, _, _) = app.outline_overlay_view().expect("overlay open");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "deep");
         app.jump_to_selected_outline_symbol(&files, 24);
@@ -2707,7 +2724,7 @@ mod tests {
         let mut app = AppState::new(files.len(), vec![false], ViewMode::SideBySide);
 
         app.toggle_outline_overlay(&files);
-        let (items, _) = app.outline_overlay_view().expect("overlay open");
+        let (items, _, _) = app.outline_overlay_view().expect("overlay open");
         assert!(items.is_empty(), "unsupported file yields an empty outline");
     }
 

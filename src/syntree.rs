@@ -89,6 +89,16 @@ struct LanguageSpec {
     query: &'static str,
 }
 
+/// Human-readable list of the languages the outline supports, for the overlay's
+/// "unavailable for this file type" hint.
+pub(crate) const OUTLINE_LANGUAGES: &str = "rust, python, javascript, typescript, go";
+
+/// Whether the outline supports the file at `path` (by extension). Lets the
+/// overlay distinguish "unsupported file type" from "supported but no symbols".
+pub(crate) fn outline_supports_path(path: &Path) -> bool {
+    spec_for_path(path).is_some()
+}
+
 /// Resolve a file path to its [`LanguageSpec`] by extension, or `None` for an
 /// unsupported / extension-less path.
 fn spec_for_path(path: &Path) -> Option<&'static LanguageSpec> {
