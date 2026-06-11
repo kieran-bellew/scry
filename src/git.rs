@@ -30,8 +30,25 @@ where
         .map(|arg| arg.as_ref().to_os_string())
         .collect();
 
+    // scry is a strictly read-only viewer, but `git diff`/`git status` will
+    // normally take `.git/index.lock` to opportunistically refresh the stat
+    // cache. In `--watch` mode that lock write is itself a filesystem event the
+    // watcher sees — scry would self-trigger a rebuild on its own diff, and the
+    // lock could collide with a real `git commit` running in another terminal.
+    // `GIT_OPTIONAL_LOCKS=0` tells git to skip any lock it does not strictly
+    // need, and `-c diff.autoRefreshIndex=false` stops `git diff` from writing
+    // the refreshed index back. Together they guarantee our own subprocesses
+    // never create or touch `index.lock`. These are prepended so an explicit
+    // later `-c` in `args` could still override the diff flag if ever needed.
+    let mut full_args: Vec<OsString> = vec![
+        OsString::from("-c"),
+        OsString::from("diff.autoRefreshIndex=false"),
+    ];
+    full_args.extend(args_vec.iter().cloned());
+
     let output = Command::new("git")
-        .args(&args_vec)
+        .args(&full_args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(cwd)
         .output()
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;

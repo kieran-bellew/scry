@@ -55,6 +55,11 @@ const WATCH_DEBOUNCE_BASE_MS: u64 = 400;
 /// Ceiling for the exponential backoff window: a repeatedly-failing rebuild
 /// (e.g. a long-held `index.lock`) backs off to roughly this before retrying.
 const WATCH_DEBOUNCE_MAX_MS: u64 = 30_000;
+/// Maximum time a watch rebuild is deferred while `.git/index.lock` exists. A
+/// commit clears the lock in well under a second, so a lock still present after
+/// this long is almost certainly stale (a crashed git, an abandoned rebase) —
+/// fire the rebuild anyway rather than wedging the refresh forever.
+const INDEX_LOCK_DEFER_TIMEOUT_MS: u64 = 10_000;
 
 // `Send + Sync` so the worker thread (see `ReviewSession::run`) can borrow these
 // closures across a `std::thread::scope`. A shared `&dyn Fn` is `Send` only when
@@ -89,7 +94,7 @@ struct ReviewSession<'a, B: Backend> {
     keybindings: &'a KeyBindings,
     rebuild: &'a RebuildFileViews<'a>,
     reresolve: &'a ReresolveComparison<'a>,
-    change_receiver: Option<&'a Receiver<()>>,
+    change_receiver: Option<&'a Receiver<WatchSignal>>,
     repo_root: &'a Path,
     watching: bool,
     highlight_cache: RefCell<HighlightCache>,
@@ -210,26 +215,99 @@ fn build_commit_overlay_items(
     Ok(items)
 }
 
-/// Whether a filesystem change at `path` should trigger a diff refresh.
+/// The *meaning* of a single filesystem change, derived purely from its path.
 ///
-/// Working-tree edits always count; inside `.git` only ref-moving paths
-/// (`refs/`, `logs/`, `HEAD`, `packed-refs`) count, and scry's own state writes
-/// under `.git/scry` never do. Without the ref-move case, committing the working
-/// tree changes nothing on disk we watch, so an `--only-uncommitted` view would
-/// never clear after a commit; ignoring object/index churn keeps a review mark
-/// or a background gc from spinning the refresh loop.
-fn watch_path_is_relevant(path: &Path, git_dir: &Path) -> bool {
-    if path.starts_with(git_dir.join("scry")) {
-        return false;
-    }
+/// macOS FSEvents coalesces a `git commit`'s near-simultaneous writes
+/// (`index.lock` create→delete, `HEAD`, `refs/heads/<branch>`, `logs/HEAD`,
+/// `COMMIT_EDITMSG`) into one batched event carrying several paths, so a single
+/// boolean "is this relevant" cannot tell "a commit landed" from "a commit is
+/// mid-flight". Classifying each path by meaning lets the event loop both decide
+/// *whether* to rebuild and *when* it is safe to (see [`WatchSignal`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WatchChange {
+    /// A ref moved (`HEAD`, `refs/heads/*`, `logs/`, `packed-refs`) or a
+    /// working-tree file changed — the diff should be rebuilt.
+    Rebuild,
+    /// `.git/index.lock` appeared or was modified — a git operation (commit,
+    /// stage) is in progress. Not noise: it gates *when* a rebuild may fire.
+    LockActivity,
+    /// scry's own state (`.git/scry/**`) or object/index churn we do not watch
+    /// (`.git/objects/**`, `.git/index`) — never triggers a rebuild on its own.
+    Ignored,
+}
+
+/// `.git/index.lock` — git's commit/stage in-progress sentinel.
+const INDEX_LOCK_NAME: &str = "index.lock";
+
+/// Classify a single filesystem change at `path` by what it *means* for the
+/// diff, relative to the repository's `git_dir` (the `.git` directory).
+///
+/// Working-tree edits and ref moves are [`WatchChange::Rebuild`]; the index lock
+/// is [`WatchChange::LockActivity`]; scry's own writes and object/index churn are
+/// [`WatchChange::Ignored`]. Pure function of the two paths — unit-tested with
+/// constructed absolute paths.
+fn classify_change(path: &Path, git_dir: &Path) -> WatchChange {
     if !path.starts_with(git_dir) {
-        return true; // a working-tree file changed
+        return WatchChange::Rebuild; // a working-tree file changed
     }
-    // Inside .git: only ref-moving paths matter.
+    // Inside .git from here on.
     let name = path.file_name().and_then(|name| name.to_str());
-    path.starts_with(git_dir.join("refs"))
+    if name == Some(INDEX_LOCK_NAME) {
+        return WatchChange::LockActivity;
+    }
+    if path.starts_with(git_dir.join("scry"))
+        || path.starts_with(git_dir.join("objects"))
+        || name == Some("index")
+    {
+        return WatchChange::Ignored;
+    }
+    if path.starts_with(git_dir.join("refs"))
         || path.starts_with(git_dir.join("logs"))
         || matches!(name, Some("HEAD" | "packed-refs"))
+    {
+        return WatchChange::Rebuild;
+    }
+    // Anything else inside .git (e.g. COMMIT_EDITMSG, MERGE_MSG) is incidental
+    // commit scaffolding — ignore it; the ref move in the same batch is what
+    // actually signals the rebuild.
+    WatchChange::Ignored
+}
+
+/// The net meaning of a *batch* of coalesced filesystem changes, folded from the
+/// per-path [`WatchChange`] classifications. macOS delivers a commit as one event
+/// with many paths; the loop needs the aggregate, not each path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+struct WatchSignal {
+    /// At least one path warrants rebuilding the diff (a ref moved or a
+    /// working-tree file changed).
+    rebuild: bool,
+    /// At least one path was `.git/index.lock` activity — a git operation is (or
+    /// just was) in progress, so a rebuild should wait for the lock to clear.
+    lock_activity: bool,
+}
+
+impl WatchSignal {
+    /// Fold one classified path into the running signal.
+    fn fold(mut self, change: WatchChange) -> Self {
+        match change {
+            WatchChange::Rebuild => self.rebuild = true,
+            WatchChange::LockActivity => self.lock_activity = true,
+            WatchChange::Ignored => {}
+        }
+        self
+    }
+
+    /// Whether this batch carried anything the loop must act on.
+    fn is_actionable(self) -> bool {
+        self.rebuild || self.lock_activity
+    }
+
+    /// Classify every path in one filesystem event and fold them into a signal.
+    fn from_paths<'p>(paths: impl IntoIterator<Item = &'p Path>, git_dir: &Path) -> Self {
+        paths.into_iter().fold(WatchSignal::default(), |signal, p| {
+            signal.fold(classify_change(p, git_dir))
+        })
+    }
 }
 
 /// Whether the resolved base/head commits differ between two comparisons — i.e.
@@ -239,7 +317,45 @@ fn refs_moved(current: &ResolvedComparison, fresh: &ResolvedComparison) -> bool 
     current.base_commit != fresh.base_commit || current.head_commit != fresh.head_commit
 }
 
-fn start_change_watcher(root: &Path) -> Result<(notify::RecommendedWatcher, Receiver<()>)> {
+/// What the lock gate says to do with a debounce-ready watch rebuild.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockGate {
+    /// No (or stale) lock — dispatch the rebuild now.
+    Fire,
+    /// `.git/index.lock` is held and the defer timeout has not elapsed — hold the
+    /// rebuild back; it will be re-evaluated on the next loop iteration.
+    Defer,
+}
+
+/// Decide whether a debounce-ready rebuild may fire while a commit/stage may be
+/// in progress, given whether `.git/index.lock` currently exists, how long the
+/// rebuild has already been deferred for the lock (`None` if not yet deferred),
+/// and the deferral timeout. Pure so the policy is unit-tested without touching
+/// the filesystem or a real clock.
+///
+/// Rule: while the lock exists, defer — *unless* the rebuild has been deferred
+/// for at least `timeout`, in which case the lock is treated as stale and the
+/// rebuild fires anyway so a crashed git can never wedge the refresh permanently.
+fn lock_gate(lock_exists: bool, deferred_for: Option<Duration>, timeout: Duration) -> LockGate {
+    if !lock_exists {
+        return LockGate::Fire;
+    }
+    match deferred_for {
+        Some(elapsed) if elapsed >= timeout => LockGate::Fire,
+        _ => LockGate::Defer,
+    }
+}
+
+/// Whether `.git/index.lock` exists right now. A best-effort filesystem probe:
+/// any error (permissions, race) is read as "absent" so the gate never wedges
+/// the refresh on an unreadable path.
+fn index_lock_exists(git_dir: &Path) -> bool {
+    git_dir.join(INDEX_LOCK_NAME).exists()
+}
+
+fn start_change_watcher(
+    root: &Path,
+) -> Result<(notify::RecommendedWatcher, Receiver<WatchSignal>)> {
     let (sender, receiver) = mpsc::channel();
     let git_dir = root.join(".git");
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
@@ -249,12 +365,11 @@ fn start_change_watcher(root: &Path) -> Result<(notify::RecommendedWatcher, Rece
         if matches!(event.kind, EventKind::Access(_)) {
             return;
         }
-        let relevant = event
-            .paths
-            .iter()
-            .any(|path| watch_path_is_relevant(path, &git_dir));
-        if relevant {
-            let _ = sender.send(());
+        // Fold the (possibly coalesced) batch into one signal so the loop sees
+        // both "a ref moved" and "index.lock is active" from a single commit.
+        let signal = WatchSignal::from_paths(event.paths.iter().map(PathBuf::as_path), &git_dir);
+        if signal.is_actionable() {
+            let _ = sender.send(signal);
         }
     })
     .context("failed to create filesystem watcher")?;
@@ -407,6 +522,13 @@ where
         })
     }
 
+    /// The repository's `.git` directory — the watcher classifies paths and the
+    /// lock gate probes `index.lock` relative to this. Mirrors the `git_dir`
+    /// computed in [`start_change_watcher`] (`watch_root` == `repo_root`).
+    fn repo_root_git_dir(&self) -> PathBuf {
+        self.repo_root.join(".git")
+    }
+
     /// The actual event loop, parameterized over the worker channels.
     fn event_loop(
         &mut self,
@@ -416,6 +538,10 @@ where
         self.draw()?;
 
         let mut pending_change_at: Option<Instant> = None;
+        // When a debounce-ready watch rebuild was first held back because
+        // `.git/index.lock` exists (a commit/stage in progress). Used to bound
+        // the deferral so a stale lock can't wedge the refresh forever.
+        let mut lock_deferred_since: Option<Instant> = None;
         // Exponential backoff window for watch rebuilds: starts at the base,
         // doubles (capped) after each failed rebuild, resets to base on success.
         let mut debounce_ms = WATCH_DEBOUNCE_BASE_MS;
@@ -504,12 +630,26 @@ where
             }
 
             if let Some(receiver) = self.change_receiver {
-                let mut saw_change = false;
-                while receiver.try_recv().is_ok() {
-                    saw_change = true;
+                // Fold every coalesced batch drained this iteration into one
+                // signal: a commit may arrive as several events (the lock create,
+                // the ref moves, the lock delete), and we want their aggregate.
+                let mut batch = WatchSignal::default();
+                while let Ok(signal) = receiver.try_recv() {
+                    batch.rebuild |= signal.rebuild;
+                    batch.lock_activity |= signal.lock_activity;
                 }
-                if saw_change {
+                if batch.is_actionable() {
+                    // Arm (or re-arm) the debounce. Even a pure lock signal arms
+                    // it: the ref move that ends the commit may land in a later
+                    // batch, and the debounce + lock gate below hold the rebuild
+                    // until the lock clears, then fire it once for the settled
+                    // commit.
                     pending_change_at = Some(Instant::now());
+                    // New lock activity restarts the deferral clock so an
+                    // in-progress commit isn't mistaken for a stale lock.
+                    if batch.lock_activity {
+                        lock_deferred_since = None;
+                    }
                     // Fresh filesystem activity: drop any backoff accrued from a
                     // transient mid-commit failure (git's `index.lock`/ref-lock
                     // churn makes the first rebuild error and double the window).
@@ -529,17 +669,41 @@ where
                 && let Some(changed_at) = pending_change_at
                 && changed_at.elapsed() >= Duration::from_millis(debounce_ms)
             {
-                pending_change_at = None;
-                // A historical commit cannot change on disk: watch-triggered
-                // rebuilds are dropped while scoped (manual refresh still works).
-                if !self.commit_scoped {
-                    requested_job = Some(RebuildJob {
-                        comparison: self.current_comparison.clone(),
-                        trigger: RebuildTrigger::Refresh {
-                            force: false,
-                            watch: true,
-                        },
-                    });
+                // index.lock gate: if a commit/stage is mid-flight, hold the
+                // rebuild back until the lock clears so we never diff a
+                // half-written index. A lock still held past the defer timeout is
+                // treated as stale and the rebuild fires anyway.
+                let lock_exists = index_lock_exists(&self.repo_root_git_dir());
+                let deferred_for = lock_deferred_since.map(|since| since.elapsed());
+                let gate = lock_gate(
+                    lock_exists,
+                    deferred_for,
+                    Duration::from_millis(INDEX_LOCK_DEFER_TIMEOUT_MS),
+                );
+                match gate {
+                    LockGate::Defer => {
+                        // Leave `pending_change_at` armed and remember when the
+                        // deferral began; re-evaluated next iteration once the
+                        // lock is gone. Faster polling keeps the wait responsive.
+                        if lock_deferred_since.is_none() {
+                            lock_deferred_since = Some(Instant::now());
+                        }
+                    }
+                    LockGate::Fire => {
+                        pending_change_at = None;
+                        lock_deferred_since = None;
+                        // A historical commit cannot change on disk: watch-triggered
+                        // rebuilds are dropped while scoped (manual refresh still works).
+                        if !self.commit_scoped {
+                            requested_job = Some(RebuildJob {
+                                comparison: self.current_comparison.clone(),
+                                trigger: RebuildTrigger::Refresh {
+                                    force: false,
+                                    watch: true,
+                                },
+                            });
+                        }
+                    }
                 }
             }
 
@@ -1314,9 +1478,10 @@ pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{refs_moved, watch_path_is_relevant};
+    use super::{LockGate, WatchChange, WatchSignal, classify_change, lock_gate, refs_moved};
     use crate::model::{ResolvedComparison, StrategyId};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     fn git_dir() -> PathBuf {
         PathBuf::from("/repo/.git")
@@ -1337,37 +1502,112 @@ mod tests {
         }
     }
 
-    #[test]
-    fn watch_relevant_for_working_tree_and_ref_moves() {
-        let git = git_dir();
-        assert!(watch_path_is_relevant(Path::new("/repo/src/main.rs"), &git));
-        assert!(watch_path_is_relevant(
-            Path::new("/repo/.git/refs/heads/x"),
-            &git
-        ));
-        assert!(watch_path_is_relevant(
-            Path::new("/repo/.git/logs/HEAD"),
-            &git
-        ));
-        assert!(watch_path_is_relevant(Path::new("/repo/.git/HEAD"), &git));
-        assert!(watch_path_is_relevant(
-            Path::new("/repo/.git/packed-refs"),
-            &git
-        ));
+    fn classify(path: &str) -> WatchChange {
+        classify_change(Path::new(path), &git_dir())
     }
 
     #[test]
-    fn watch_irrelevant_for_scry_state_and_object_churn() {
+    fn classify_working_tree_and_ref_moves_as_rebuild() {
+        // A working-tree edit and every ref-moving path are "rebuild" signals.
+        assert_eq!(classify("/repo/src/main.rs"), WatchChange::Rebuild);
+        assert_eq!(classify("/repo/.git/refs/heads/x"), WatchChange::Rebuild);
+        assert_eq!(classify("/repo/.git/logs/HEAD"), WatchChange::Rebuild);
+        assert_eq!(classify("/repo/.git/HEAD"), WatchChange::Rebuild);
+        assert_eq!(classify("/repo/.git/packed-refs"), WatchChange::Rebuild);
+    }
+
+    #[test]
+    fn classify_index_lock_as_lock_activity() {
+        // index.lock is the "git operation in progress" signal — not noise.
+        assert_eq!(classify("/repo/.git/index.lock"), WatchChange::LockActivity);
+    }
+
+    #[test]
+    fn classify_scry_state_and_object_index_churn_as_ignored() {
+        assert_eq!(classify("/repo/.git/scry/reviewed/y"), WatchChange::Ignored);
+        assert_eq!(classify("/repo/.git/index"), WatchChange::Ignored);
+        assert_eq!(classify("/repo/.git/objects/ab/cd"), WatchChange::Ignored);
+        // Commit scaffolding files are incidental — the ref move in the same
+        // batch is what actually triggers the rebuild.
+        assert_eq!(classify("/repo/.git/COMMIT_EDITMSG"), WatchChange::Ignored);
+        assert_eq!(classify("/repo/.git/MERGE_MSG"), WatchChange::Ignored);
+    }
+
+    #[test]
+    fn watch_signal_folds_a_coalesced_commit_batch() {
+        // A macOS-coalesced commit: index.lock create, HEAD + ref moves, log,
+        // editmsg — all in one event. The fold must report BOTH that a rebuild
+        // is warranted and that lock activity was seen (so the loop gates it).
         let git = git_dir();
-        assert!(!watch_path_is_relevant(
-            Path::new("/repo/.git/scry/reviewed/y"),
-            &git
-        ));
-        assert!(!watch_path_is_relevant(Path::new("/repo/.git/index"), &git));
-        assert!(!watch_path_is_relevant(
-            Path::new("/repo/.git/objects/ab/cd"),
-            &git
-        ));
+        let paths = [
+            PathBuf::from("/repo/.git/index.lock"),
+            PathBuf::from("/repo/.git/HEAD"),
+            PathBuf::from("/repo/.git/refs/heads/main"),
+            PathBuf::from("/repo/.git/logs/HEAD"),
+            PathBuf::from("/repo/.git/COMMIT_EDITMSG"),
+        ];
+        let signal = WatchSignal::from_paths(paths.iter().map(PathBuf::as_path), &git);
+        assert!(signal.rebuild);
+        assert!(signal.lock_activity);
+        assert!(signal.is_actionable());
+    }
+
+    #[test]
+    fn watch_signal_ignores_pure_noise_batch() {
+        let git = git_dir();
+        let paths = [
+            PathBuf::from("/repo/.git/objects/ab/cd"),
+            PathBuf::from("/repo/.git/scry/reviewed/y"),
+            PathBuf::from("/repo/.git/index"),
+        ];
+        let signal = WatchSignal::from_paths(paths.iter().map(PathBuf::as_path), &git);
+        assert!(!signal.is_actionable());
+    }
+
+    #[test]
+    fn watch_signal_lock_only_batch_is_actionable_without_rebuild() {
+        // A bare lock create (no ref move yet) is actionable so the loop arms the
+        // debounce and waits for the lock to clear, but does not itself rebuild.
+        let git = git_dir();
+        let signal = WatchSignal::from_paths([Path::new("/repo/.git/index.lock")], &git);
+        assert!(signal.lock_activity);
+        assert!(!signal.rebuild);
+        assert!(signal.is_actionable());
+    }
+
+    #[test]
+    fn lock_gate_fires_when_no_lock() {
+        let timeout = Duration::from_secs(10);
+        assert_eq!(lock_gate(false, None, timeout), LockGate::Fire);
+        // Even if a deferral clock is set, an absent lock fires immediately.
+        assert_eq!(
+            lock_gate(false, Some(Duration::from_secs(1)), timeout),
+            LockGate::Fire
+        );
+    }
+
+    #[test]
+    fn lock_gate_defers_while_lock_held_within_timeout() {
+        let timeout = Duration::from_secs(10);
+        assert_eq!(lock_gate(true, None, timeout), LockGate::Defer);
+        assert_eq!(
+            lock_gate(true, Some(Duration::from_secs(3)), timeout),
+            LockGate::Defer
+        );
+    }
+
+    #[test]
+    fn lock_gate_fires_when_lock_is_stale_past_timeout() {
+        let timeout = Duration::from_secs(10);
+        // A lock still held at/after the timeout is treated as stale.
+        assert_eq!(
+            lock_gate(true, Some(Duration::from_secs(10)), timeout),
+            LockGate::Fire
+        );
+        assert_eq!(
+            lock_gate(true, Some(Duration::from_secs(11)), timeout),
+            LockGate::Fire
+        );
     }
 
     #[test]
