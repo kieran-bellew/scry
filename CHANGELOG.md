@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/kieran-bellew/scry/compare/v0.1.0...v0.1.1) - 2026-06-11
+
+### Added
+
+- *(config)* table-driven help text + bindable clear_search action
+- *(render)* clearer commit-range styling with an accent left-bar
+- *(git)* scope the diff to a range of commits in the browser
+- *(diff)* better intra-line emphasis via Histogram
+
+### Fixed
+
+- *(search)* match the unpadded window so highlights skip trailing pad
+- *(search)* index matches in rendered-row space, not file-line space
+- *(terminal)* don't drain input on watch/manual refresh
+- *(terminal)* reset watch debounce on fresh activity
+- *(app)* commit browser opens on first commit so Space marks immediately
+- *(terminal)* track HEAD in the commit-browser baseline on re-resolve
+- *(app)* scroll the file tree independently of the selection
+- *(app)* scroll the file tree with the mouse wheel
+
+### Other
+
+- *(fold)* remove speculative dead-code (straddle/block-bounds queries)
+- feat/live-update-tests
+- feat/commit-range
+- *(coords)* distinct RawLine/DisplayRow newtypes at the fold seam
+- feat/regex-search
+- feat/fold-rangemap
+- document release-plz automated versioning flow in CLAUDE.md
+- add release-plz for automated version bumps + changelog
+- make doc references clickable links (were inline code)
+- note cargo-dist release.yml ownership and dependabot policy in CLAUDE.md
+- bump actions/checkout from 4 to 6 ([#2](https://github.com/kieran-bellew/scry/pull/2))
+
 ## [0.1.0] - 2026-06-10
 
 Initial public release of scry, an interactive TUI for reviewing git diffs.
