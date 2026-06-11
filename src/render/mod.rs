@@ -46,6 +46,7 @@ use crate::{
         DiffFileView, LineHighlightKind, LineNumber, PaneOffsets, PaneSide, ResolvedComparison,
         ThemeMode, UnifiedRow, UnifiedRowKind, ViewMode,
     },
+    syntree::OutlineItem,
     text::{
         char_display_width, char_range_to_column_range, column_range_to_char_range, display_width,
         fit_line, normalize_content, pad_to_width, slice_columns,
@@ -382,6 +383,7 @@ pub(crate) fn help_lines(keybindings: &KeyBindings, width: usize) -> Vec<Line<'s
             vec![
                 one(Action::ToggleView),
                 one(Action::ToggleTree),
+                one(Action::ToggleOutline),
                 one(Action::ToggleFolds),
                 one(Action::ExpandFold),
                 one(Action::ToggleLog),
@@ -511,6 +513,61 @@ fn commit_overlay_lines(
             Span::styled(gutter.to_string(), gutter_style),
             Span::styled(fit_line(&body, width.saturating_sub(1)), row_style),
         ]));
+    }
+
+    while lines.len() < body_line_count {
+        lines.push(Line::from(fit_line("", width)));
+    }
+    lines.truncate(body_line_count);
+    lines
+}
+
+/// Render the code-outline overlay: a scrolling, selectable list of the current
+/// file's symbols (`kind` label + name), filling the body region exactly so the
+/// frame stays the terminal's height. An empty list shows a "no symbols" hint.
+fn outline_overlay_lines(
+    items: &[OutlineItem],
+    selected: usize,
+    width: usize,
+    body_line_count: usize,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_line_count);
+    lines.push(Line::from(fit_line("", width)));
+    lines.push(Line::styled(
+        fit_line("  OUTLINE  (j/k: move, enter: jump, esc: close)", width),
+        Style::default()
+            .fg(ui_theme().chrome)
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(fit_line("", width)));
+
+    if items.is_empty() {
+        lines.push(Line::styled(
+            fit_line("  (no symbols found for this file)", width),
+            dir_style(),
+        ));
+        while lines.len() < body_line_count {
+            lines.push(Line::from(fit_line("", width)));
+        }
+        lines.truncate(body_line_count);
+        return lines;
+    }
+
+    let visible_rows = body_line_count.saturating_sub(3).max(1);
+    let scroll = tree_scroll_for_selection(selected, items.len(), visible_rows);
+    for (index, item) in items.iter().enumerate().skip(scroll).take(visible_rows) {
+        let is_selected = index == selected;
+        let marker = if is_selected { "\u{25b8} " } else { "  " };
+        // Fixed-width kind column keeps the names aligned into a readable table.
+        let body = format!(" {marker}{:<6} {}", item.kind.label(), item.name);
+        let row_style = if is_selected {
+            Style::default()
+                .bg(ui_theme().selected_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(fit_line(&body, width), row_style));
     }
 
     while lines.len() < body_line_count {
@@ -2082,6 +2139,7 @@ pub(crate) fn render_frame(
     let show_help = app.is_help_visible();
     let commit_overlay = app.commit_overlay_view();
     let commit_anchor = app.commit_overlay_anchor();
+    let outline_overlay = app.outline_overlay_view();
     let tree_width = app.prefs.tree_width.get();
     let split_percent = app.prefs.split_percent.get();
     let log_entries = if app.prefs.show_log {
@@ -2171,7 +2229,14 @@ pub(crate) fn render_frame(
     let mut lines = render_header(app, files, ctx, &frame_ctx);
     // Separator between the header and the body/overlay.
     lines.push(horizontal_rule(layout.columns));
-    if let Some((items, selected)) = commit_overlay {
+    if let Some((items, selected)) = outline_overlay {
+        lines.extend(outline_overlay_lines(
+            items,
+            selected,
+            layout.columns,
+            layout.body_line_count,
+        ));
+    } else if let Some((items, selected)) = commit_overlay {
         lines.extend(commit_overlay_lines(
             items,
             selected,
@@ -2664,6 +2729,41 @@ mod tests {
             grid.iter().any(|line| line.contains("unchanged lines")),
             "expected a fold marker"
         );
+    }
+
+    #[test]
+    fn outline_overlay_replaces_body_and_lists_symbols() {
+        let files = sample_files();
+        let mut app = AppState::new(files.len(), vec![false; files.len()], ViewMode::SideBySide);
+        app.toggle_outline_overlay(&files);
+        let grid = render_grid(&app, &files, 80, 20);
+        assert_fills_terminal(&grid, 80, 20);
+        let joined = grid.join("\n");
+        assert!(joined.contains("OUTLINE"), "outline header missing");
+        // src/alpha.rs defines `fn alpha`, which the outline lists.
+        assert!(joined.contains("alpha"), "outline should list the symbol");
+    }
+
+    #[test]
+    fn outline_overlay_width_exact_for_empty_file() {
+        // A non-source path yields no symbols; the overlay still fills the body.
+        let items: Vec<crate::syntree::OutlineItem> = Vec::new();
+        let width = 50;
+        let lines = super::outline_overlay_lines(&items, 0, width, 12);
+        assert_eq!(lines.len(), 12, "overlay must fill the body region exactly");
+        for line in &lines {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(
+                crate::text::display_width(&text),
+                width,
+                "outline line not width-exact: {line:?}"
+            );
+        }
+        let joined: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(joined.contains("no symbols"), "empty hint missing");
     }
 
     #[test]

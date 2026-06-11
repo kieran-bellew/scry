@@ -69,6 +69,16 @@ pub(crate) enum CommitListItem {
     Commit(CommitEntry),
 }
 
+/// Selection state of the code-outline overlay: the extracted symbols for the
+/// current file plus the highlighted index. Built (via tree-sitter) when the
+/// overlay opens and discarded when it closes, so it always reflects the file
+/// on screen.
+#[derive(Clone, Debug)]
+pub(crate) struct OutlineOverlayState {
+    pub(crate) items: Vec<crate::syntree::OutlineItem>,
+    pub(crate) selected: usize,
+}
+
 /// Selection state of the commit-browsing overlay.
 #[derive(Clone, Debug)]
 pub(crate) struct CommitOverlayState {
@@ -303,6 +313,8 @@ pub(crate) enum Modal {
     /// viewport on a short terminal).
     Help(usize),
     Commits(CommitOverlayState),
+    /// Code-outline overlay: a navigable symbol list for the current file.
+    Outline(OutlineOverlayState),
 }
 
 #[derive(Clone, Debug)]
@@ -628,6 +640,95 @@ impl AppState {
             selected,
             anchor: None,
         });
+    }
+
+    /// Toggle the code-outline overlay for the current file. Opening extracts
+    /// the symbols via tree-sitter from the head (right) text; a file with no
+    /// supported language or no symbols opens an (empty) overlay that shows a
+    /// "no symbols" message rather than silently no-opping, so the key always
+    /// gives feedback. Pressing the key again (or from any other modal state)
+    /// closes it.
+    pub(crate) fn toggle_outline_overlay(&mut self, files: &[DiffFileView]) {
+        if matches!(self.modal, Modal::Outline(_)) {
+            self.modal = Modal::None;
+            return;
+        }
+        if files.is_empty() {
+            return;
+        }
+        let file = &files[self.file_index];
+        let items = outline_items_for_file(file);
+        // Start the selection on the symbol at or just before the current
+        // viewport line, so opening the outline lands near where you are.
+        let selected = self.outline_selection_near_viewport(files, &items);
+        self.modal = Modal::Outline(OutlineOverlayState { items, selected });
+    }
+
+    /// The index of the outline symbol at or just before the line currently at
+    /// the top of the viewport (0 when the list is empty or the viewport is
+    /// above the first symbol).
+    fn outline_selection_near_viewport(
+        &self,
+        files: &[DiffFileView],
+        items: &[crate::syntree::OutlineItem],
+    ) -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+        let display_rows = self.current_display_rows(files);
+        let top_raw = raw_line_at(&display_rows, self.scroll_offset);
+        let file = &files[self.file_index];
+        let rows = file.rows_for_mode(self.prefs.view_mode);
+        let top_head_line = rows
+            .get(top_raw.get())
+            .and_then(|row| row.right_index)
+            .unwrap_or(0);
+        // Last symbol whose line is <= the viewport's top head line.
+        items
+            .iter()
+            .rposition(|item| item.line <= top_head_line)
+            .unwrap_or(0)
+    }
+
+    /// Outline overlay items and selected index, for rendering.
+    pub(crate) fn outline_overlay_view(&self) -> Option<(&[crate::syntree::OutlineItem], usize)> {
+        match &self.modal {
+            Modal::Outline(overlay) => Some((overlay.items.as_slice(), overlay.selected)),
+            _ => None,
+        }
+    }
+
+    /// Move the outline-overlay selection by `delta`, clamped to the list.
+    fn move_outline_selection(&mut self, delta: isize) {
+        if let Modal::Outline(overlay) = &mut self.modal {
+            let last = overlay.items.len().saturating_sub(1) as isize;
+            overlay.selected = (overlay.selected as isize + delta).clamp(0, last) as usize;
+        }
+    }
+
+    /// Jump the diff body to the head line of the currently selected outline
+    /// symbol and close the overlay. A no-op (just closes) when the list is
+    /// empty. Reuses the same fold-aware line→display-row mapping the rest of
+    /// the navigation uses, so the jump respects folds and scroll clamping.
+    fn jump_to_selected_outline_symbol(&mut self, files: &[DiffFileView], rows: u16) {
+        let Modal::Outline(overlay) = &self.modal else {
+            return;
+        };
+        let target_head_line = overlay.items.get(overlay.selected).map(|item| item.line);
+        self.modal = Modal::None;
+        let Some(head_line) = target_head_line else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let raw_line =
+            raw_line_for_head_line(&files[self.file_index], self.prefs.view_mode, head_line);
+        let display_rows = self.current_display_rows(files);
+        let max_scroll = max_scroll_for_current_file(files, self, rows);
+        self.scroll_offset = display_row_for_line(&display_rows, raw_line)
+            .saturating_sub(FILE_SWITCH_CONTEXT_LINES)
+            .min(max_scroll);
     }
 
     /// Overlay items and selected index, for rendering.
@@ -1482,6 +1583,10 @@ impl AppState {
                 self.clear_search();
                 Effect::None
             }
+            Action::ToggleOutline => {
+                self.toggle_outline_overlay(files);
+                Effect::None
+            }
         }
     }
 }
@@ -1659,6 +1764,38 @@ fn move_horizontal(
                 .clamp(0, max_offsets.right as isize) as usize;
         }
     }
+}
+
+/// Extract the code outline for a file from its head (right) text, keyed by the
+/// head path's extension. Returns an empty list for renamed-away / deleted
+/// files (no head path) or unsupported languages — the overlay treats "no
+/// items" uniformly.
+fn outline_items_for_file(file: &DiffFileView) -> Vec<crate::syntree::OutlineItem> {
+    let Some(head_path) = file.descriptor.head_path.as_deref() else {
+        return Vec::new();
+    };
+    let source = file.right_lines.join("\n");
+    crate::syntree::extract_outline(std::path::Path::new(head_path), &source)
+}
+
+/// Map a 0-based head-file line index to the raw row index in the active view
+/// that displays it. Outline jump targets are head lines; the body navigates in
+/// raw rows, so this finds the row whose `right_index` equals (or is the first
+/// at/after) the target head line. Falls back to clamping at the last row.
+fn raw_line_for_head_line(file: &DiffFileView, view_mode: ViewMode, head_line: usize) -> RawLine {
+    let rows = file.rows_for_mode(view_mode);
+    let exact = rows
+        .iter()
+        .position(|row| row.right_index == Some(head_line));
+    if let Some(index) = exact {
+        return RawLine::new(index);
+    }
+    // No exact row (e.g. the head line sits inside a collapsed alignment) —
+    // take the first row whose head index is at or beyond the target.
+    let after = rows
+        .iter()
+        .position(|row| row.right_index.is_some_and(|index| index >= head_line));
+    RawLine::new(after.unwrap_or_else(|| rows.len().saturating_sub(1)))
 }
 
 fn build_hunk_line_range(
@@ -2020,6 +2157,30 @@ pub(crate) fn handle_keypress(
         return Effect::None;
     }
 
+    if matches!(app.modal, Modal::Outline(_)) {
+        // Outline overlay: j/k (and arrows) move the symbol highlight, Enter
+        // jumps the body to it (closing the overlay), Esc closes; the toggle
+        // key closes too. Other keys are inert so the body stays put.
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.move_outline_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.move_outline_selection(1),
+            KeyCode::PageUp => {
+                app.move_outline_selection(-(get_body_line_count(rows as usize) as isize))
+            }
+            KeyCode::PageDown => {
+                app.move_outline_selection(get_body_line_count(rows as usize) as isize)
+            }
+            KeyCode::Enter => app.jump_to_selected_outline_symbol(files, rows),
+            KeyCode::Esc => app.modal = Modal::None,
+            _ => {
+                if matches!(keybindings.action_for_key(key), Some(Action::ToggleOutline)) {
+                    app.modal = Modal::None;
+                }
+            }
+        }
+        return Effect::None;
+    }
+
     if let Modal::Commits(overlay) = &mut app.modal {
         // Modal: navigation moves the highlight, Space marks/clears a range
         // anchor, Enter applies (single commit, or the anchored span), Esc
@@ -2345,6 +2506,8 @@ fn handle_modal_mouse(mouse: MouseEvent, app: &mut AppState, rows: u16) -> Effec
         MouseEventKind::ScrollUp => {
             if app.is_help_visible() {
                 app.scroll_help(-(MOUSE_WHEEL_SCROLL_LINES as isize));
+            } else if app.outline_overlay_view().is_some() {
+                app.move_outline_selection(-1);
             } else {
                 app.move_commit_selection(-1);
             }
@@ -2352,12 +2515,17 @@ fn handle_modal_mouse(mouse: MouseEvent, app: &mut AppState, rows: u16) -> Effec
         MouseEventKind::ScrollDown => {
             if app.is_help_visible() {
                 app.scroll_help(MOUSE_WHEEL_SCROLL_LINES as isize);
+            } else if app.outline_overlay_view().is_some() {
+                app.move_outline_selection(1);
             } else {
                 app.move_commit_selection(1);
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if app.is_help_visible() {
+            if app.is_help_visible() || app.outline_overlay_view().is_some() {
+                // A click outside a list item dismisses the help / outline
+                // overlay (the outline has no clickable rows yet — keyboard
+                // drives the jump).
                 app.close_modal();
             } else if let Some(effect) = app.pick_commit_at_row(mouse.row as usize, body_line_count)
             {
@@ -2458,6 +2626,89 @@ mod tests {
             &file.right_added_line_indexes,
         );
         file
+    }
+
+    fn rust_source_lines() -> Vec<&'static str> {
+        vec![
+            "struct Point {",     // 0
+            "    x: i32,",        // 1
+            "}",                  // 2
+            "",                   // 3
+            "fn area() -> i32 {", // 4
+            "    0",              // 5
+            "}",                  // 6
+        ]
+    }
+
+    #[test]
+    fn outline_overlay_toggles_open_and_closed() {
+        let lines = rust_source_lines();
+        let file = create_test_file(&lines, &lines);
+        let files = vec![file];
+        let mut app = AppState::new(files.len(), vec![false], ViewMode::SideBySide);
+
+        assert!(app.outline_overlay_view().is_none());
+        app.toggle_outline_overlay(&files);
+        // Extracted the two Rust definitions from the head text.
+        let (items, _) = app.outline_overlay_view().expect("overlay open");
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Point", "area"]);
+
+        // Toggling again closes it.
+        app.toggle_outline_overlay(&files);
+        assert!(app.outline_overlay_view().is_none());
+    }
+
+    #[test]
+    fn outline_jump_scrolls_body_to_symbol_line() {
+        // A function defined deep in a long file, so the jump must actually
+        // scroll (a short file fits the viewport and clamps to 0).
+        let body: Vec<String> = (0..200).map(|i| format!("// pad {i}")).collect();
+        let mut lines = vec!["// header"];
+        for line in &body {
+            lines.push(line.as_str());
+        }
+        lines.push("fn deep() -> i32 {"); // defined far down
+        lines.push("    1");
+        lines.push("}");
+        let def_line = lines.len() - 3; // 0-based head line of `fn deep`
+
+        let file = create_test_file(&lines, &lines);
+        let files = vec![file];
+        let mut app = AppState::new(files.len(), vec![false], ViewMode::SideBySide);
+        // Folding off so display rows == raw rows == head lines for this fixture.
+        app.prefs.fold_unchanged = false;
+
+        app.toggle_outline_overlay(&files);
+        let (items, _) = app.outline_overlay_view().expect("overlay open");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "deep");
+        app.jump_to_selected_outline_symbol(&files, 24);
+
+        // The overlay closed and the body scrolled toward the def line (minus
+        // the context margin), clamped to the file's max scroll. Either way the
+        // jump moved the viewport (non-zero) and the def line is now visible.
+        assert!(app.outline_overlay_view().is_none());
+        let target = def_line.saturating_sub(super::FILE_SWITCH_CONTEXT_LINES);
+        let max_scroll = super::max_scroll_for_current_file(&files, &app, 24);
+        assert_eq!(app.scroll_offset, DisplayRow::new(target).min(max_scroll));
+        assert!(app.scroll_offset.get() > 0, "jump should scroll the body");
+        assert!(
+            app.scroll_offset.get() <= def_line,
+            "the definition line stays at or below the top of the viewport"
+        );
+    }
+
+    #[test]
+    fn outline_overlay_opens_empty_for_unsupported_language() {
+        let mut file = create_test_file(&["hello"], &["hello"]);
+        file.descriptor.head_path = Some("notes.txt".to_string());
+        let files = vec![file];
+        let mut app = AppState::new(files.len(), vec![false], ViewMode::SideBySide);
+
+        app.toggle_outline_overlay(&files);
+        let (items, _) = app.outline_overlay_view().expect("overlay open");
+        assert!(items.is_empty(), "unsupported file yields an empty outline");
     }
 
     #[test]
