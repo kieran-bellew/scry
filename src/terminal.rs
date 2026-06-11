@@ -583,11 +583,19 @@ where
                 if let Some(response) = latest {
                     pending = None;
                     self.app.notice = None;
+                    // Only a scope change (commit pick / scope-back) swaps the
+                    // whole view context, where keys typed against the old scope
+                    // could misapply to a different file set. A watch or manual
+                    // refresh keeps the same comparison, so queued input stays
+                    // valid — dropping it would eat deliberate keystrokes (e.g.
+                    // the `b`/Space pressed on first load while an initial watch
+                    // rebuild was in flight, making the commit overlay feel dead).
+                    let scope_change = matches!(
+                        response.job.trigger,
+                        RebuildTrigger::PickCommit { .. } | RebuildTrigger::ScopeBack { .. }
+                    );
                     let outcome = self.apply_rebuild_response(response, &mut debounce_ms);
-                    // After swapping in the new state, discard any terminal input
-                    // that queued up while the worker was busy, so stale keypresses
-                    // aren't applied to the freshly-swapped views.
-                    if outcome.applied {
+                    if outcome.applied && scope_change {
                         self.drain_pending_input()?;
                     }
                     // A failed watch refresh re-arms the debounce to retry.
