@@ -510,6 +510,14 @@ where
                 }
                 if saw_change {
                     pending_change_at = Some(Instant::now());
+                    // Fresh filesystem activity: drop any backoff accrued from a
+                    // transient mid-commit failure (git's `index.lock`/ref-lock
+                    // churn makes the first rebuild error and double the window).
+                    // Without this, a commit's settled refresh keeps using the
+                    // grown debounce and lags seconds behind. The backoff still
+                    // protects a genuinely-stuck rebuild that retries with no new
+                    // events.
+                    debounce_ms = WATCH_DEBOUNCE_BASE_MS;
                 }
             }
 
