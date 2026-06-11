@@ -20,11 +20,12 @@ use crate::{
     coords::{DisplayRow, RawLine},
     fold::{build_display_rows, build_hunk_start_lines, display_row_for_line, raw_line_at},
     git::CommitEntry,
-    model::{DiffFileView, LineNumber, PaneOffsets, PaneSide, UnifiedRowKind, ViewMode},
+    model::{
+        DiffFileView, LineNumber, PaneOffsets, PaneSide, UnifiedRow, UnifiedRowKind, ViewMode,
+    },
     render::{
         SplitPercent, TreeWidth, create_layout_for_mode, get_body_line_count,
         get_max_pane_offsets_for_mode, get_pane_for_column_in_mode, get_visible_line_count,
-        unified_row_text,
     },
     tree::{
         TreeRow, build_tree_rows_collapsed, filtered_file_indexes, tree_row_for_file,
@@ -1879,36 +1880,32 @@ fn build_search_match_line_indexes(
     matcher: &SearchMatcher,
     view_mode: ViewMode,
 ) -> Vec<RawLine> {
-    if view_mode == ViewMode::Unified {
-        return file
-            .unified_rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                unified_row_text(file, row).is_some_and(|text| matcher.is_match(text))
-            })
-            .map(|(index, _)| RawLine::new(index))
-            .collect();
-    }
+    // Index into the SAME row space the view renders and that
+    // `display_row_for_line`/`is_current_match` consume: `unified_rows` for
+    // Unified, `aligned_rows` for SideBySide. The aligned space inserts extra
+    // rows for unbalanced hunks, so iterating file-line indices here would
+    // mis-place every match below the first such hunk.
+    let rows = file.rows_for_mode(view_mode);
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row_matches_search(file, row, matcher))
+        .map(|(index, _)| RawLine::new(index))
+        .collect()
+}
 
-    let max_lines = file.left_lines.len().max(file.right_lines.len());
-    let mut match_indexes = Vec::new();
-    for line_index in 0..max_lines {
-        let left_matches = file
-            .left_lines
-            .get(line_index)
-            .is_some_and(|line| matcher.is_match(line));
-        let right_matches = file
-            .right_lines
-            .get(line_index)
-            .is_some_and(|line| matcher.is_match(line));
-
-        if left_matches || right_matches {
-            match_indexes.push(RawLine::new(line_index));
-        }
-    }
-
-    match_indexes
+/// Whether a rendered row matches the query on either pane — a row carries a
+/// left (deleted) and/or right (added/context) line, and a SideBySide match can
+/// land on either side.
+fn row_matches_search(file: &DiffFileView, row: &UnifiedRow, matcher: &SearchMatcher) -> bool {
+    let left = row
+        .left_index
+        .and_then(|index| file.left_lines.get(index))
+        .is_some_and(|line| matcher.is_match(line));
+    let right = row
+        .right_index
+        .and_then(|index| file.right_lines.get(index))
+        .is_some_and(|line| matcher.is_match(line));
+    left || right
 }
 
 fn first_match_index_from_line(
@@ -2654,6 +2651,47 @@ mod tests {
         assert_eq!(
             build_search_match_line_indexes(&file, &literal_matcher("alpha"), ViewMode::Unified),
             vec![RawLine::new(0)]
+        );
+    }
+
+    #[test]
+    fn sidebyside_search_indexes_aligned_rows_not_file_lines() {
+        use crate::model::{UnifiedRow, UnifiedRowKind};
+        // An insertion shifts "tail" to aligned-row 2 while its file-line index
+        // is 1 (left) / 2 (right). Matches must be in aligned-ROW space (what
+        // the view renders and `display_row_for_line` consumes), not file-line
+        // space — the regression the old `0..max_lines` loop produced.
+        let mut file = create_test_file(&["alpha", "tail"], &["alpha", "inserted", "tail"]);
+        file.aligned_rows = vec![
+            UnifiedRow {
+                kind: UnifiedRowKind::Context,
+                left_index: Some(0),
+                right_index: Some(0),
+            },
+            UnifiedRow {
+                kind: UnifiedRowKind::Added,
+                left_index: None,
+                right_index: Some(1),
+            },
+            UnifiedRow {
+                kind: UnifiedRowKind::Context,
+                left_index: Some(1),
+                right_index: Some(2),
+            },
+        ];
+
+        assert_eq!(
+            build_search_match_line_indexes(&file, &literal_matcher("tail"), ViewMode::SideBySide),
+            vec![RawLine::new(2)],
+            "match must be the aligned-row index, not the file-line index"
+        );
+        assert_eq!(
+            build_search_match_line_indexes(
+                &file,
+                &literal_matcher("inserted"),
+                ViewMode::SideBySide
+            ),
+            vec![RawLine::new(1)],
         );
     }
 
