@@ -14,7 +14,7 @@ mod layout;
 mod theme;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // Re-export the layout geometry types and clamped-offset newtypes so existing
 // `render::FrameLayout` / `render::TreeWidth` / `render::SplitPercent` import
@@ -50,7 +50,10 @@ use crate::{
         char_display_width, char_range_to_column_range, column_range_to_char_range, display_width,
         fit_line, normalize_content, pad_to_width, slice_columns,
     },
-    tree::{TreeRow, build_tree_rows_collapsed, file_name, tree_scroll_for_selection},
+    tree::{
+        TreeRow, build_tree_rows_collapsed, file_name, filtered_file_matches,
+        tree_scroll_for_selection,
+    },
 };
 
 /// Scrollbar glyphs: a solid block for the thumb, a light vertical line for the
@@ -1414,6 +1417,87 @@ fn truncate_keep_tail(value: &str, width: usize) -> String {
     format!("\u{2026}{tail}")
 }
 
+/// Build the file-tree name cell as styled spans, accenting the chars that the
+/// go-to-file filter matched.
+///
+/// `matched` holds char offsets into `name` (the filename tail) to emphasize.
+/// The name is left-truncated keeping the tail (mirroring [`truncate_keep_tail`])
+/// and right-padded to `name_width`; matched chars that survive truncation get
+/// `accent_style`, everything else `base_style`. The combined spans are always
+/// exactly `name_width` display columns so the row stays width-exact.
+fn accented_name_spans(
+    name: &str,
+    matched: &HashSet<usize>,
+    name_width: usize,
+    base_style: Style,
+    accent_style: Style,
+) -> Vec<Span<'static>> {
+    if name_width == 0 {
+        return Vec::new();
+    }
+
+    let chars: Vec<char> = name.chars().collect();
+
+    // Determine which original filename char indices are displayed, and any
+    // leading ellipsis, mirroring `truncate_keep_tail`.
+    let (start, leading_ellipsis) = if display_width(name) <= name_width {
+        (0usize, false)
+    } else {
+        let tail_budget = name_width - 1; // one column for the ellipsis
+        let mut tail_width = 0usize;
+        let mut start = chars.len();
+        while start > 0 {
+            let char_width = char_display_width(chars[start - 1]);
+            if tail_width + char_width > tail_budget {
+                break;
+            }
+            tail_width += char_width;
+            start -= 1;
+        }
+        (start, true)
+    };
+
+    // Emit one span per char, coalescing runs of the same style. Matched chars
+    // (only those that survived truncation) accent; the ellipsis and padding
+    // are never accented.
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut current: Option<(bool, String)> = None;
+    let push = |spans: &mut Vec<Span<'static>>, current: &mut Option<(bool, String)>| {
+        if let Some((accented, text)) = current.take() {
+            let style = if accented { accent_style } else { base_style };
+            spans.push(Span::styled(text, style));
+        }
+    };
+
+    if leading_ellipsis {
+        current = Some((false, "\u{2026}".to_string()));
+    }
+
+    let mut used_columns = if leading_ellipsis { 1 } else { 0 };
+    for (offset, ch) in chars.iter().enumerate().skip(start) {
+        let accented = matched.contains(&offset);
+        used_columns += char_display_width(*ch);
+        match &mut current {
+            Some((cur_accent, text)) if *cur_accent == accented => text.push(*ch),
+            _ => {
+                push(&mut spans, &mut current);
+                current = Some((accented, ch.to_string()));
+            }
+        }
+    }
+    push(&mut spans, &mut current);
+
+    // Right-pad with spaces (never accented) to keep the cell width-exact.
+    if used_columns < name_width {
+        spans.push(Span::styled(
+            " ".repeat(name_width - used_columns),
+            base_style,
+        ));
+    }
+
+    spans
+}
+
 fn status_color(status: char) -> Color {
     let status_colors = ui_theme().status;
     match status {
@@ -1435,6 +1519,9 @@ struct TreeCellInput<'a> {
     reviewed_flags: &'a [bool],
     changed_since_review: &'a [bool],
     collapsed_dirs: &'a HashSet<String>,
+    /// Go-to-file match highlight: file_index → display-path char offsets that
+    /// matched the filter. Empty when no filter is active.
+    match_indices: &'a HashMap<usize, Vec<u32>>,
     width: usize,
 }
 
@@ -1447,6 +1534,7 @@ fn format_tree_cell(input: &TreeCellInput<'_>) -> Vec<Span<'static>> {
         reviewed_flags,
         changed_since_review,
         collapsed_dirs,
+        match_indices,
         width,
     } = *input;
     let Some(row) = tree_rows.get(row_index) else {
@@ -1521,16 +1609,51 @@ fn format_tree_cell(input: &TreeCellInput<'_>) -> Vec<Span<'static>> {
             };
 
             let name_width = width.saturating_sub(tail_width + 5);
-            let name_text = pad_to_width(truncate_keep_tail(name, name_width), name_width);
 
-            vec![
+            // Go-to-file highlight: translate the matched display-path char
+            // offsets to filename-tail offsets (matches in the directory portion
+            // aren't shown in the name cell, so they drop out).
+            let name_start = file.descriptor.display_path.chars().count() - name.chars().count();
+            let matched_name_chars: HashSet<usize> = match_indices
+                .get(file_index)
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .filter_map(|&i| (i as usize).checked_sub(name_start))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let name_spans = if matched_name_chars.is_empty() {
+                vec![Span::styled(
+                    pad_to_width(truncate_keep_tail(name, name_width), name_width),
+                    name_style,
+                )]
+            } else {
+                // Reuse the search match colour as the accent for matched chars.
+                let accent_style = style_with_bg(Style::default().fg(ui_theme().search.match_fg))
+                    .add_modifier(Modifier::BOLD);
+                accented_name_spans(
+                    name,
+                    &matched_name_chars,
+                    name_width,
+                    name_style,
+                    accent_style,
+                )
+            };
+
+            let mut spans = vec![
                 Span::styled("  ".to_string(), style_with_bg(Style::default())),
                 Span::styled(status.to_string(), status_style),
                 Span::styled(" ".to_string(), style_with_bg(Style::default())),
-                Span::styled(name_text, name_style),
-                Span::styled(" ".to_string(), style_with_bg(Style::default())),
-                Span::styled(tail_text, tail_style),
-            ]
+            ];
+            spans.extend(name_spans);
+            spans.push(Span::styled(
+                " ".to_string(),
+                style_with_bg(Style::default()),
+            ));
+            spans.push(Span::styled(tail_text, tail_style));
+            spans
         }
     }
 }
@@ -1614,6 +1737,19 @@ fn render_body_rows(
     // navigation is visible); otherwise it highlights the open file.
     let tree_selected_file_index = app.goto_selected_file_index(files).unwrap_or(file_index);
 
+    // While a go-to-file filter is active, map each matched file to the display-
+    // path char offsets nucleo matched, so the tree cell can accent those chars.
+    // Empty when no filter is active (the normal grouped tree shows no matches).
+    let goto_filter = app.goto_filter();
+    let match_indices: HashMap<usize, Vec<u32>> = if goto_filter.is_empty() {
+        HashMap::new()
+    } else {
+        filtered_file_matches(files, goto_filter)
+            .into_iter()
+            .map(|m| (m.file_index, m.indices))
+            .collect()
+    };
+
     let mut body_lines: Vec<Line<'static>> = Vec::with_capacity(layout.body_line_count);
     for row in 0..layout.body_line_count {
         let display_index = clamped_scroll_offset + row;
@@ -1629,6 +1765,7 @@ fn render_body_rows(
                 reviewed_flags,
                 changed_since_review,
                 collapsed_dirs,
+                match_indices: &match_indices,
                 width: layout.tree_width,
             }));
             let (separator_glyph, separator_style) = if row_in_thumb(tree_thumb, row) {
@@ -2234,9 +2371,10 @@ mod tests {
     use ratatui::text::Span;
 
     use super::{
-        RenderCtx, SCROLLBAR_THUMB, apply_range_emphasis, emphasis_char_range_in_window,
-        format_pane_line, match_ranges, render_frame, scrollbar_thumb_range, search_match_summary,
-        spans_from_styled_ranges, truncate_keep_tail, version_tag,
+        RenderCtx, SCROLLBAR_THUMB, accented_name_spans, apply_range_emphasis,
+        emphasis_char_range_in_window, format_pane_line, match_ranges, render_frame,
+        scrollbar_thumb_range, search_match_summary, spans_from_styled_ranges, truncate_keep_tail,
+        version_tag,
     };
     use crate::app::{AppState, SearchMatcher};
     use crate::config::KeyBindings;
@@ -3219,5 +3357,79 @@ mod tests {
         let grid = render_grid_with(&rebuilt, &new_files, &test_comparison(), false, 80, 20);
         assert_fills_terminal(&grid, 80, 20);
         assert!(grid.join("\n").contains("only.rs"));
+    }
+
+    /// For each char position in `name`, the style its rendered span carries —
+    /// used to assert exactly which chars the go-to-file highlight accents.
+    fn name_char_styles(spans: &[Span<'static>]) -> Vec<(char, Style)> {
+        spans
+            .iter()
+            .flat_map(|span| {
+                let style = span.style;
+                span.content.chars().map(move |ch| (ch, style))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn accented_name_spans_are_width_exact_and_padded() {
+        let base = Style::default();
+        let accent = Style::default().fg(Color::Yellow);
+        let matched: HashSet<usize> = [0, 1].into();
+
+        let spans = accented_name_spans("model.rs", &matched, 20, base, accent);
+
+        // Restyling chars must not change the rendered width — the cell stays
+        // exactly `name_width` columns (the *_fills_terminal invariant).
+        assert_eq!(display_width(&concatenated(&spans)), 20);
+    }
+
+    #[test]
+    fn accented_name_spans_highlight_only_matched_chars() {
+        let base = Style::default();
+        let accent = Style::default().fg(Color::Yellow);
+        // Accent the 'm' (0) and the 'd' (2) of "model.rs".
+        let matched: HashSet<usize> = [0, 2].into();
+
+        let spans = accented_name_spans("model.rs", &matched, 20, base, accent);
+        let styled = name_char_styles(&spans);
+
+        // The first 8 entries are the filename chars; padding follows.
+        assert_eq!(styled[0], ('m', accent));
+        assert_eq!(styled[1], ('o', base));
+        assert_eq!(styled[2], ('d', accent));
+        assert_eq!(styled[3], ('e', base));
+        // Trailing pad is never accented.
+        assert!(
+            styled
+                .iter()
+                .skip(8)
+                .all(|(ch, style)| *ch == ' ' && *style == base)
+        );
+    }
+
+    #[test]
+    fn accented_name_spans_drop_matches_lost_to_truncation() {
+        let base = Style::default();
+        let accent = Style::default().fg(Color::Yellow);
+        // Match the very first char of a long name that won't fit; truncation
+        // keeps the tail, so that match is dropped (not mis-highlighted).
+        let name = "averylongfilename.rs";
+        let matched: HashSet<usize> = [0].into();
+        let width = 8;
+
+        let spans = accented_name_spans(name, &matched, width, base, accent);
+        let rendered = concatenated(&spans);
+
+        assert_eq!(display_width(&rendered), width);
+        assert!(
+            rendered.starts_with('\u{2026}'),
+            "truncated name keeps a tail ellipsis"
+        );
+        // No char is accented (the only match fell outside the visible tail).
+        assert!(
+            spans.iter().all(|span| span.style == base),
+            "dropped match must not accent any visible char: {spans:?}"
+        );
     }
 }
