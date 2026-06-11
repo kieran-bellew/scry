@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/kieran-bellew/scry/compare/v0.1.1...v0.1.2) - 2026-06-11
+
+### Added
+
+- *(tree)* nucleo-scored fuzzy go-to-file with match highlighting — relevance
+  ranking (prefix/word-boundary/camelCase bonuses) and bolded matched chars.
+- *(outline)* toggleable tree-sitter code outline (`O`): functions/structs/etc.
+  for rust, python, javascript, typescript, go — navigate and jump to a symbol;
+  unsupported file types show a clear hint.
+
+### Fixed
+
+- *(terminal)* git-aware watch classification + `index.lock`-gated rebuilds, and
+  `GIT_OPTIONAL_LOCKS=0`/`diff.autoRefreshIndex=false` on git subprocesses — a
+  commit now reliably triggers exactly one refresh (no more FSEvents flakiness),
+  and scry's own diffs no longer self-trigger the watcher.
+
 ## [0.1.1](https://github.com/kieran-bellew/scry/compare/v0.1.0...v0.1.1) - 2026-06-11
 
 ### Added
