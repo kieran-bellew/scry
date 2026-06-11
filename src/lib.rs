@@ -21,6 +21,7 @@ mod render;
 mod review;
 mod session;
 mod syntax;
+mod syntree;
 mod terminal;
 mod text;
 mod tree;

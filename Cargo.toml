@@ -28,6 +28,16 @@ serde = { version = "1.0.228", features = ["derive"] }
 similar = "3.1.1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 toml = "1.1.2"
+# Tree-sitter (MIT) powers the code outline — structural parse trees syntect
+# can't provide. The grammar crates below are C-compiled (need a `cc`); the set
+# is deliberately limited to five languages to keep build time and the binary
+# reasonable.
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-go = "0.25"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 
