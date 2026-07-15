@@ -130,6 +130,11 @@ cli ──▶ git ───────▶ diff ──────▶ model ─�
   mpsc channel mirroring the watcher; the UI stays interactive with a spinner
   while pending, stale input is drained on swap, and a monotonic sequence drops
   superseded results. Copies go to the clipboard (native tool + OSC 52 fallback).
+  The watcher is worktree-aware: it resolves a `GitDirs` (per-worktree `--git-dir`
+  plus shared `--git-common-dir`) and watches the working tree *and* any git dir
+  outside it, so ref moves are caught even when `.git` is a gitlink file pointing
+  into the main repo. `classify_change` treats paths under either git dir as
+  internal; the `index.lock` lock gate probes the per-worktree dir.
 
 ### Persistence
 

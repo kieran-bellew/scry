@@ -50,14 +50,35 @@ impl StableHasher {
     }
 }
 
+/// The git directory scry persists into and probes for `index.lock`. In a
+/// linked worktree this is the *per-worktree* dir (`<main>/.git/worktrees/<name>`),
+/// which holds `HEAD`, the index, and scry's own state — so review/note state is
+/// naturally isolated per worktree.
 pub(crate) fn get_git_dir(repo_root: &Path) -> Result<PathBuf> {
-    let git_dir = run_git_text(["rev-parse", "--git-dir"], repo_root)?;
-    let parsed = PathBuf::from(git_dir.trim());
-    if parsed.is_absolute() {
-        Ok(parsed)
+    resolve_git_path(repo_root, "--git-dir")
+}
+
+/// The shared ("common") git directory. Equals [`get_git_dir`] in a normal repo;
+/// in a linked worktree it is the main repository's `.git`, where branch refs,
+/// `packed-refs`, and reflogs live (a worktree's per-worktree dir only holds
+/// `HEAD`, the index, and scry state). The watcher must observe both to catch
+/// every ref move.
+pub(crate) fn get_git_common_dir(repo_root: &Path) -> Result<PathBuf> {
+    resolve_git_path(repo_root, "--git-common-dir")
+}
+
+fn resolve_git_path(repo_root: &Path, flag: &str) -> Result<PathBuf> {
+    let raw = run_git_text(["rev-parse", flag], repo_root)?;
+    let parsed = PathBuf::from(raw.trim());
+    let absolute = if parsed.is_absolute() {
+        parsed
     } else {
-        Ok(repo_root.join(parsed))
-    }
+        repo_root.join(parsed)
+    };
+    // Canonicalize so `starts_with` checks line up with the resolved paths the
+    // filesystem watcher reports (e.g. macOS reports `/private/tmp/...`). Fall
+    // back to the uncanonicalized path if the dir can't be resolved.
+    Ok(fs::canonicalize(&absolute).unwrap_or(absolute))
 }
 
 pub(crate) fn comparison_scope_key(comparison: &ResolvedComparison) -> String {

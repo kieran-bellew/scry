@@ -41,7 +41,7 @@ use crate::{
     model::{DiffFileView, LineNumber, ResolvedComparison},
     note::NoteStore,
     render::{RenderCtx, render_empty_state, render_frame},
-    review::ReviewStore,
+    review::{ReviewStore, get_git_common_dir, get_git_dir},
     session::SessionStore,
 };
 
@@ -96,6 +96,10 @@ struct ReviewSession<'a, B: Backend> {
     reresolve: &'a ReresolveComparison<'a>,
     change_receiver: Option<&'a Receiver<WatchSignal>>,
     repo_root: &'a Path,
+    /// The per-worktree git dir (`HEAD`, index, `index.lock`, scry state). May
+    /// live outside `repo_root` in a linked worktree, so it cannot be derived as
+    /// `repo_root/.git`. Used by the lock gate to probe `index.lock`.
+    git_dir: PathBuf,
     watching: bool,
     highlight_cache: RefCell<HighlightCache>,
     app: AppState,
@@ -239,32 +243,68 @@ enum WatchChange {
 /// `.git/index.lock` — git's commit/stage in-progress sentinel.
 const INDEX_LOCK_NAME: &str = "index.lock";
 
+/// The git directories scry watches and probes. In a normal repo `git_dir` and
+/// `common_dir` are the same `.git`; in a linked worktree they differ — `git_dir`
+/// is the per-worktree dir (`HEAD`, index, `index.lock`, scry state) and
+/// `common_dir` is the main `.git` (shared branch refs, `packed-refs`, reflogs).
+/// Both live *outside* the worktree's working tree, so the watcher must add them
+/// explicitly; classification must treat paths under *either* as git-internal.
+#[derive(Clone, Debug)]
+struct GitDirs {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+impl GitDirs {
+    fn resolve(repo_root: &Path) -> Result<Self> {
+        Ok(Self {
+            git_dir: get_git_dir(repo_root)?,
+            common_dir: get_git_common_dir(repo_root)?,
+        })
+    }
+
+    /// Whether `path` lies inside any git directory.
+    fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.git_dir) || path.starts_with(&self.common_dir)
+    }
+
+    /// Whether `path` is in any `refs`/`logs` tree (a ref move).
+    fn in_refs_or_logs(&self, path: &Path) -> bool {
+        [&self.git_dir, &self.common_dir]
+            .into_iter()
+            .any(|dir| path.starts_with(dir.join("refs")) || path.starts_with(dir.join("logs")))
+    }
+
+    /// Whether `path` is scry's own state or git object/index churn — never a
+    /// reason to rebuild. (Note: a worktree's `git_dir` nests under `common_dir`,
+    /// so a `common_dir/objects` check also covers it.)
+    fn is_internal_churn(&self, path: &Path) -> bool {
+        path.starts_with(self.git_dir.join("scry"))
+            || path.starts_with(self.git_dir.join("objects"))
+            || path.starts_with(self.common_dir.join("objects"))
+    }
+}
+
 /// Classify a single filesystem change at `path` by what it *means* for the
-/// diff, relative to the repository's `git_dir` (the `.git` directory).
+/// diff, relative to the repository's [`GitDirs`].
 ///
 /// Working-tree edits and ref moves are [`WatchChange::Rebuild`]; the index lock
 /// is [`WatchChange::LockActivity`]; scry's own writes and object/index churn are
-/// [`WatchChange::Ignored`]. Pure function of the two paths — unit-tested with
+/// [`WatchChange::Ignored`]. Pure function of the paths — unit-tested with
 /// constructed absolute paths.
-fn classify_change(path: &Path, git_dir: &Path) -> WatchChange {
-    if !path.starts_with(git_dir) {
+fn classify_change(path: &Path, git_dirs: &GitDirs) -> WatchChange {
+    if !git_dirs.contains(path) {
         return WatchChange::Rebuild; // a working-tree file changed
     }
-    // Inside .git from here on.
+    // Inside a git dir from here on.
     let name = path.file_name().and_then(|name| name.to_str());
     if name == Some(INDEX_LOCK_NAME) {
         return WatchChange::LockActivity;
     }
-    if path.starts_with(git_dir.join("scry"))
-        || path.starts_with(git_dir.join("objects"))
-        || name == Some("index")
-    {
+    if git_dirs.is_internal_churn(path) || name == Some("index") {
         return WatchChange::Ignored;
     }
-    if path.starts_with(git_dir.join("refs"))
-        || path.starts_with(git_dir.join("logs"))
-        || matches!(name, Some("HEAD" | "packed-refs"))
-    {
+    if git_dirs.in_refs_or_logs(path) || matches!(name, Some("HEAD" | "packed-refs")) {
         return WatchChange::Rebuild;
     }
     // Anything else inside .git (e.g. COMMIT_EDITMSG, MERGE_MSG) is incidental
@@ -303,9 +343,9 @@ impl WatchSignal {
     }
 
     /// Classify every path in one filesystem event and fold them into a signal.
-    fn from_paths<'p>(paths: impl IntoIterator<Item = &'p Path>, git_dir: &Path) -> Self {
+    fn from_paths<'p>(paths: impl IntoIterator<Item = &'p Path>, git_dirs: &GitDirs) -> Self {
         paths.into_iter().fold(WatchSignal::default(), |signal, p| {
-            signal.fold(classify_change(p, git_dir))
+            signal.fold(classify_change(p, git_dirs))
         })
     }
 }
@@ -353,11 +393,29 @@ fn index_lock_exists(git_dir: &Path) -> bool {
     git_dir.join(INDEX_LOCK_NAME).exists()
 }
 
+/// The minimal set of directories to watch recursively: the working tree, plus
+/// any git dir not already covered by it. In a normal repo `.git` is under the
+/// working tree, so this is just `[root]`. In a linked worktree the git dirs live
+/// under the main repo (outside the working tree) and are added explicitly; a
+/// worktree's `git_dir` nests under `common_dir`, so watching `common_dir`
+/// recursively already covers it and it is deduped out.
+fn watch_roots(root: &Path, git_dirs: &GitDirs) -> Vec<PathBuf> {
+    let mut roots = vec![root.to_path_buf()];
+    // common_dir before git_dir so the (nested) git_dir is skipped when present.
+    for dir in [&git_dirs.common_dir, &git_dirs.git_dir] {
+        if !roots.iter().any(|covered| dir.starts_with(covered)) {
+            roots.push(dir.clone());
+        }
+    }
+    roots
+}
+
 fn start_change_watcher(
     root: &Path,
 ) -> Result<(notify::RecommendedWatcher, Receiver<WatchSignal>)> {
     let (sender, receiver) = mpsc::channel();
-    let git_dir = root.join(".git");
+    let git_dirs = GitDirs::resolve(root)?;
+    let classify_dirs = git_dirs.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let Ok(event) = result else {
             return;
@@ -367,15 +425,18 @@ fn start_change_watcher(
         }
         // Fold the (possibly coalesced) batch into one signal so the loop sees
         // both "a ref moved" and "index.lock is active" from a single commit.
-        let signal = WatchSignal::from_paths(event.paths.iter().map(PathBuf::as_path), &git_dir);
+        let signal =
+            WatchSignal::from_paths(event.paths.iter().map(PathBuf::as_path), &classify_dirs);
         if signal.is_actionable() {
             let _ = sender.send(signal);
         }
     })
     .context("failed to create filesystem watcher")?;
-    watcher
-        .watch(root, RecursiveMode::Recursive)
-        .context("failed to watch repository for changes")?;
+    for watch_root in watch_roots(root, &git_dirs) {
+        watcher
+            .watch(&watch_root, RecursiveMode::Recursive)
+            .with_context(|| format!("failed to watch {} for changes", watch_root.display()))?;
+    }
     Ok((watcher, receiver))
 }
 
@@ -522,11 +583,10 @@ where
         })
     }
 
-    /// The repository's `.git` directory — the watcher classifies paths and the
-    /// lock gate probes `index.lock` relative to this. Mirrors the `git_dir`
-    /// computed in [`start_change_watcher`] (`watch_root` == `repo_root`).
-    fn repo_root_git_dir(&self) -> PathBuf {
-        self.repo_root.join(".git")
+    /// The per-worktree git dir the lock gate probes for `index.lock`. Resolved
+    /// once at startup (it may live outside `repo_root` in a linked worktree).
+    fn repo_root_git_dir(&self) -> &Path {
+        &self.git_dir
     }
 
     /// The actual event loop, parameterized over the worker channels.
@@ -673,7 +733,7 @@ where
                 // rebuild back until the lock clears so we never diff a
                 // half-written index. A lock still held past the defer timeout is
                 // treated as stale and the rebuild fires anyway.
-                let lock_exists = index_lock_exists(&self.repo_root_git_dir());
+                let lock_exists = index_lock_exists(self.repo_root_git_dir());
                 let deferred_for = lock_deferred_since.map(|since| since.elapsed());
                 let gate = lock_gate(
                     lock_exists,
@@ -1444,6 +1504,7 @@ pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<
             reresolve,
             change_receiver,
             repo_root,
+            git_dir: get_git_dir(repo_root).unwrap_or_else(|_| repo_root.join(".git")),
             highlight_cache: RefCell::new(HighlightCache::new()),
             app,
         };
@@ -1478,13 +1539,29 @@ pub(crate) fn start_interactive_review(review: InteractiveReview<'_>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{LockGate, WatchChange, WatchSignal, classify_change, lock_gate, refs_moved};
+    use super::{
+        GitDirs, LockGate, WatchChange, WatchSignal, classify_change, lock_gate, refs_moved,
+        watch_roots,
+    };
     use crate::model::{ResolvedComparison, StrategyId};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    fn git_dir() -> PathBuf {
-        PathBuf::from("/repo/.git")
+    fn git_dir() -> GitDirs {
+        // Normal repo: per-worktree and common dir are the same `.git`.
+        GitDirs {
+            git_dir: PathBuf::from("/repo/.git"),
+            common_dir: PathBuf::from("/repo/.git"),
+        }
+    }
+
+    /// Linked worktree: per-worktree dir under the main repo's `worktrees/`,
+    /// shared refs in the main `.git` (which is `git_dir`'s ancestor).
+    fn worktree_dirs() -> GitDirs {
+        GitDirs {
+            git_dir: PathBuf::from("/main/.git/worktrees/wt"),
+            common_dir: PathBuf::from("/main/.git"),
+        }
     }
 
     fn comparison(base: &str, head: &str) -> ResolvedComparison {
@@ -1531,6 +1608,52 @@ mod tests {
         // batch is what actually triggers the rebuild.
         assert_eq!(classify("/repo/.git/COMMIT_EDITMSG"), WatchChange::Ignored);
         assert_eq!(classify("/repo/.git/MERGE_MSG"), WatchChange::Ignored);
+    }
+
+    #[test]
+    fn classify_handles_linked_worktree_dirs() {
+        let dirs = worktree_dirs();
+        let c = |p: &str| classify_change(Path::new(p), &dirs);
+        // Working-tree edit inside the worktree (outside both git dirs).
+        assert_eq!(c("/worktree/src/main.rs"), WatchChange::Rebuild);
+        // HEAD/index/lock live in the per-worktree dir.
+        assert_eq!(c("/main/.git/worktrees/wt/HEAD"), WatchChange::Rebuild);
+        assert_eq!(c("/main/.git/worktrees/wt/index"), WatchChange::Ignored);
+        assert_eq!(
+            c("/main/.git/worktrees/wt/index.lock"),
+            WatchChange::LockActivity
+        );
+        // Per-worktree reflog is a ref move.
+        assert_eq!(c("/main/.git/worktrees/wt/logs/HEAD"), WatchChange::Rebuild);
+        // scry state lives under the per-worktree dir — never a rebuild.
+        assert_eq!(
+            c("/main/.git/worktrees/wt/scry/reviewed/y"),
+            WatchChange::Ignored
+        );
+        // Shared branch refs / packed-refs live in the common dir.
+        assert_eq!(c("/main/.git/refs/heads/main"), WatchChange::Rebuild);
+        assert_eq!(c("/main/.git/packed-refs"), WatchChange::Rebuild);
+        // Shared objects are churn, not a rebuild.
+        assert_eq!(c("/main/.git/objects/ab/cd"), WatchChange::Ignored);
+    }
+
+    #[test]
+    fn watch_roots_normal_repo_is_just_the_working_tree() {
+        // `.git` nests under the working tree, so a single recursive watch covers
+        // everything — no extra watches added.
+        let roots = watch_roots(Path::new("/repo"), &git_dir());
+        assert_eq!(roots, vec![PathBuf::from("/repo")]);
+    }
+
+    #[test]
+    fn watch_roots_worktree_adds_only_the_common_dir() {
+        // The per-worktree dir nests under the common dir, so watching the common
+        // dir recursively covers it — only `[worktree, common]` is needed.
+        let roots = watch_roots(Path::new("/worktree"), &worktree_dirs());
+        assert_eq!(
+            roots,
+            vec![PathBuf::from("/worktree"), PathBuf::from("/main/.git")]
+        );
     }
 
     #[test]
